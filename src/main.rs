@@ -1,0 +1,953 @@
+#![windows_subsystem = "windows"]
+//! LinkMover — déplace des dossiers vers un autre disque et laisse une jonction à leur place.
+
+mod history;
+mod jobs;
+mod ops;
+mod procs;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+use serde::{Deserialize, Serialize};
+
+use history::Status;
+use jobs::{Blockers, Level, MoveOpts, RestoreOpts, Shared, Worker};
+use ops::Progress;
+
+const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
+const RED: Color32 = Color32::from_rgb(235, 100, 100);
+const ORANGE: Color32 = Color32::from_rgb(230, 170, 70);
+const GREY: Color32 = Color32::from_rgb(150, 150, 150);
+
+fn main() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("LinkMover")
+            .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([760.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native("LinkMover", opts, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+}
+
+// ------------------------------------------------------------------ réglages
+
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    dest_root: String,
+    backup: bool,
+    kill: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { dest_root: r"I:\C-Offload".into(), backup: true, kill: true }
+    }
+}
+
+fn settings_file() -> PathBuf {
+    history::file().with_file_name("settings.json")
+}
+
+fn load_settings() -> Settings {
+    std::fs::read_to_string(settings_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ état
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Scan,
+    Move,
+    History,
+    Log,
+}
+
+struct ScanItem {
+    path: PathBuf,
+    bytes: u64,
+    link: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct ScanState {
+    generation: u64,
+    running: bool,
+    items: Vec<ScanItem>,
+    total: usize,
+    done: usize,
+}
+
+enum Confirm {
+    Move,
+    Restore { id: u64, from_backup: bool, names: Vec<String> },
+    DeleteBackup(u64),
+    Forget(u64),
+}
+
+struct App {
+    tab: Tab,
+    worker: Worker,
+    scan: Arc<Mutex<ScanState>>,
+    scan_path: String,
+    // Déplacer
+    src: String,
+    last_src: String,
+    dest_root: String,
+    dest_name: String,
+    backup: bool,
+    kill: bool,
+    procs: Vec<(procs::Proc, bool)>,
+    extra: String,
+    service: String,
+    // Historique
+    r_kill: bool,
+    r_delete_target: bool,
+    r_service: String,
+    confirm: Option<Confirm>,
+    is_admin: bool,
+    /// Lancé dans le conteneur d'une app MSIX (ex. Claude) : écritures dans AppData virtualisées.
+    packaged: bool,
+    free: Vec<(String, u64)>,
+    free_at: Instant,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        setup_fonts(ctx);
+        let s = load_settings();
+        let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users".into());
+        let worker = Worker {
+            shared: Arc::new(Mutex::new(Shared::default())),
+            prog: Arc::new(Progress::default()),
+            ctx: ctx.clone(),
+            history: Arc::new(Mutex::new(history::load())),
+        };
+        let first_run = !history::file().exists();
+        let mut app = Self {
+            tab: Tab::Scan,
+            worker,
+            scan: Arc::default(),
+            scan_path: profile,
+            src: String::new(),
+            last_src: String::new(),
+            dest_root: s.dest_root,
+            dest_name: String::new(),
+            backup: s.backup,
+            kill: s.kill,
+            procs: Vec::new(),
+            extra: String::new(),
+            service: String::new(),
+            r_kill: true,
+            r_delete_target: false,
+            r_service: String::new(),
+            confirm: None,
+            is_admin: unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 },
+            packaged: ops::is_packaged(),
+            free: Vec::new(),
+            free_at: Instant::now() - Duration::from_secs(60),
+        };
+        // Premier lancement : retrouver tout seul les jonctions déjà créées.
+        if first_run && !app.packaged {
+            app.start("Import des jonctions existantes", jobs::do_import);
+        }
+        app
+    }
+
+    fn save_settings(&self) {
+        let s = Settings { dest_root: self.dest_root.clone(), backup: self.backup, kill: self.kill };
+        if let Ok(j) = serde_json::to_string_pretty(&s) {
+            let f = settings_file();
+            let _ = std::fs::create_dir_all(f.parent().unwrap());
+            let _ = std::fs::write(f, j);
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.worker.shared.lock().unwrap().running
+    }
+
+    fn start(&mut self, title: &str, f: impl FnOnce(&Worker) -> Result<String, String> + Send + 'static) {
+        {
+            let mut s = self.worker.shared.lock().unwrap();
+            if s.running {
+                return;
+            }
+            s.running = true;
+            s.title = title.to_string();
+            s.step.clear();
+            s.last = None;
+        }
+        self.worker.prog.cancel.store(false, Ordering::Relaxed);
+        self.worker.prog.reset(0);
+        self.worker.log(Level::Info, format!("===== {title}"));
+        let w = self.worker.clone();
+        std::thread::spawn(move || {
+            let r = f(&w);
+            match &r {
+                Ok(m) => w.log(Level::Ok, format!("✔ {m}")),
+                Err(e) => w.log(Level::Err, format!("✖ {e}")),
+            }
+            let mut s = w.shared.lock().unwrap();
+            s.running = false;
+            s.last = Some(r);
+            drop(s);
+            w.ctx.request_repaint();
+        });
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        let root = PathBuf::from(self.scan_path.trim());
+        let generation = {
+            let mut s = self.scan.lock().unwrap();
+            s.generation += 1;
+            s.running = true;
+            s.items.clear();
+            s.total = 0;
+            s.done = 0;
+            s.generation
+        };
+        let st = self.scan.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dirs: Vec<PathBuf> = std::fs::read_dir(&root)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.file_type().map(|t| t.is_dir() || t.is_symlink()).unwrap_or(false))
+                        .map(|e| e.path())
+                        .collect()
+                })
+                .unwrap_or_default();
+            st.lock().unwrap().total = dirs.len();
+            for d in dirs {
+                if st.lock().unwrap().generation != generation {
+                    return;
+                }
+                let link = ops::link_target(&d);
+                let bytes = if link.is_some() { 0 } else { ops::stats(&d).bytes };
+                let mut s = st.lock().unwrap();
+                if s.generation != generation {
+                    return;
+                }
+                s.items.push(ScanItem { path: d, bytes, link });
+                s.done += 1;
+                drop(s);
+                ctx.request_repaint();
+            }
+            let mut s = st.lock().unwrap();
+            if s.generation == generation {
+                s.running = false;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn set_source(&mut self, p: &Path) {
+        self.src = p.display().to_string();
+        self.tab = Tab::Move;
+    }
+
+    fn refresh_procs(&mut self) {
+        let src = PathBuf::from(self.src.trim());
+        self.procs = procs::related(&src, None, &self.extra).into_iter().map(|p| (p, true)).collect();
+    }
+
+    fn checked_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .procs
+            .iter()
+            .filter(|(_, c)| *c)
+            .map(|(p, _)| procs::stem_of(&p.name))
+            .chain(self.extra.split(',').map(procs::stem_of).filter(|s| !s.is_empty()))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn dest_path(&self) -> PathBuf {
+        PathBuf::from(self.dest_root.trim()).join(self.dest_name.trim())
+    }
+
+    // -------------------------------------------------------------- en-tête
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        if self.free_at.elapsed() > Duration::from_secs(2) {
+            self.free_at = Instant::now();
+            let mut drives = vec!["C:".to_string()];
+            let d = ops::drive_of(Path::new(&self.dest_root));
+            if d.ends_with(':') && !drives.contains(&d) {
+                drives.push(d);
+            }
+            self.free = drives
+                .into_iter()
+                .filter_map(|d| ops::free_space(Path::new(&format!("{d}\\"))).map(|f| (d, f)))
+                .collect();
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("LinkMover").strong());
+            ui.add_space(12.0);
+            ui.selectable_value(&mut self.tab, Tab::Scan, "🔍 Analyser");
+            ui.selectable_value(&mut self.tab, Tab::Move, "📦 Déplacer");
+            let n = self.worker.history.lock().unwrap().iter().filter(|e| e.status() == Status::Active).count();
+            ui.selectable_value(&mut self.tab, Tab::History, format!("🔗 Liaisons ({n})"));
+            ui.selectable_value(&mut self.tab, Tab::Log, "📜 Journal");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.is_admin {
+                    ui.colored_label(GREEN, "🛡 Admin");
+                } else if ui
+                    .button("🛡 Relancer en admin")
+                    .on_hover_text("Nécessaire pour arrêter un service Windows ou toucher à ProgramData")
+                    .clicked()
+                {
+                    relaunch_admin(self.worker.clone());
+                }
+                ui.separator();
+                for (d, f) in self.free.iter().rev() {
+                    let c = if *f < 5 * 1024 * 1024 * 1024 { RED } else { GREY };
+                    ui.colored_label(c, format!("{d} {} libres", ops::human(*f)));
+                }
+            });
+        });
+        if self.packaged {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    RED,
+                    "⚠ LinkMover a été lancé depuis une app « conteneur » (ex. Claude). Windows virtualise alors AppData :                      les jonctions seraient invisibles pour tes autres applis. Les opérations sont bloquées.",
+                );
+                if ui.button("Relancer hors du conteneur").clicked() && relaunch_outside() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        }
+        ui.add_space(4.0);
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let (running, title, step, last) = {
+            let s = self.worker.shared.lock().unwrap();
+            (s.running, s.title.clone(), s.step.clone(), s.last.clone())
+        };
+        ui.add_space(4.0);
+        if running {
+            let p = &self.worker.prog;
+            let done = p.done.load(Ordering::Relaxed);
+            let total = p.total.load(Ordering::Relaxed).max(1);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.strong(&title);
+                ui.label(RichText::new(&step).color(GREY));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Arrêter").on_hover_text("Interrompt la copie. L'original n'est pas touché.").clicked() {
+                        p.cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+            });
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total as f32)
+                    .text(format!("{} / {}", ops::human(done), ops::human(total))),
+            );
+            let cur = p.current.lock().unwrap().clone();
+            ui.label(RichText::new(cur).small().color(GREY));
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        } else if let Some(r) = last {
+            ui.horizontal(|ui| {
+                match &r {
+                    Ok(m) => ui.colored_label(GREEN, format!("✔ {m}")),
+                    Err(e) => ui.colored_label(RED, format!("✖ {e}")),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("OK").clicked() {
+                        self.worker.shared.lock().unwrap().last = None;
+                    }
+                    if ui.small_button("Journal").clicked() {
+                        self.tab = Tab::Log;
+                    }
+                });
+            });
+        } else {
+            ui.label(RichText::new("Prêt.").color(GREY));
+        }
+        ui.add_space(4.0);
+    }
+
+    // -------------------------------------------------------------- Analyser
+
+    fn tab_scan(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            ui.label("Dossier :");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.scan_path).desired_width(ui.available_width() - 260.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("📁").on_hover_text("Choisir un dossier").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_directory(&self.scan_path).pick_folder() {
+                    self.scan_path = p.display().to_string();
+                    self.start_scan(&ctx);
+                }
+            }
+            if ui.button("⬆ Parent").clicked() {
+                if let Some(p) = Path::new(&self.scan_path).parent() {
+                    self.scan_path = p.display().to_string();
+                    self.start_scan(&ctx);
+                }
+            }
+            if ui.button("🔍 Analyser").clicked() || enter {
+                self.start_scan(&ctx);
+            }
+        });
+        ui.horizontal(|ui| {
+            for (label, path) in quick_paths() {
+                if ui.small_button(label).clicked() {
+                    self.scan_path = path;
+                    self.start_scan(&ctx);
+                }
+            }
+        });
+        ui.separator();
+
+        let (running, done, total) = {
+            let s = self.scan.lock().unwrap();
+            (s.running, s.done, s.total)
+        };
+        if running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Analyse… {done} / {total} dossiers"));
+            });
+        }
+        let mut rows: Vec<(PathBuf, u64, Option<PathBuf>)> = self
+            .scan
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| (i.path.clone(), i.bytes, i.link.clone()))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        let sum: u64 = rows.iter().map(|r| r.1).sum();
+        if !rows.is_empty() {
+            ui.label(RichText::new(format!("Total des sous-dossiers : {}", ops::human(sum))).color(GREY));
+        }
+        let mut open: Option<PathBuf> = None;
+        let mut take: Option<PathBuf> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("scan").striped(true).num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+                for (path, bytes, link) in &rows {
+                    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    if let Some(t) = link {
+                        ui.colored_label(GREEN, "🔗 lien");
+                        ui.label(format!("{name}  →  {}", t.display()));
+                        ui.label("");
+                    } else {
+                        let c = if *bytes > 5 << 30 { ORANGE } else if *bytes > 1 << 30 { Color32::WHITE } else { GREY };
+                        ui.colored_label(c, RichText::new(ops::human(*bytes)).monospace());
+                        ui.label(&name);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Ouvrir").on_hover_text("Analyser l'intérieur").clicked() {
+                                open = Some(path.clone());
+                            }
+                            let ok = ops::forbidden(path).is_none();
+                            if ui.add_enabled(ok, egui::Button::new("Déplacer →").small()).clicked() {
+                                take = Some(path.clone());
+                            }
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(p) = open {
+            self.scan_path = p.display().to_string();
+            self.start_scan(&ctx);
+        }
+        if let Some(p) = take {
+            self.set_source(&p);
+        }
+    }
+
+    // -------------------------------------------------------------- Déplacer
+
+    fn tab_move(&mut self, ui: &mut egui::Ui) {
+        if self.src != self.last_src {
+            self.last_src = self.src.clone();
+            self.dest_name = suggested_name(Path::new(self.src.trim()));
+            self.service = if self.src.to_lowercase().contains("claude-data") { "CoworkVMService".into() } else { String::new() };
+            self.refresh_procs();
+        }
+        let running = self.running();
+        ui.add_enabled_ui(!running, |ui| {
+            egui::Grid::new("move").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+                ui.label("Dossier à déplacer");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.src).desired_width(560.0).hint_text(r"C:\Users\…\dossier"));
+                    if ui.button("📁").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.src = p.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Disque / dossier de destination");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.dest_root).desired_width(560.0));
+                    if ui.button("📁").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.dest_root = p.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Nom sur la destination");
+                ui.add(egui::TextEdit::singleline(&mut self.dest_name).desired_width(300.0));
+                ui.end_row();
+
+                ui.label("");
+                ui.label(RichText::new(format!("{}  ⇐ jonction ⇐  {}", self.dest_path().display(), self.src.trim())).color(GREY));
+                ui.end_row();
+            });
+
+            ui.separator();
+            ui.checkbox(&mut self.backup, format!("💾 Faire une sauvegarde avant (dans {}\\Backups)", self.dest_root.trim()));
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.kill, "⛔ Fermer les applis qui utilisent ce dossier");
+                if ui.small_button("🔄 Détecter").clicked() {
+                    self.refresh_procs();
+                }
+            });
+            if self.kill {
+                ui.indent("procs", |ui| {
+                    if self.procs.is_empty() {
+                        ui.label(RichText::new("Aucune appli détectée.").color(GREY));
+                    }
+                    for (p, c) in &mut self.procs {
+                        ui.checkbox(c, format!("{}  (pid {})   {}", p.name, p.pid, p.exe));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Autres process à fermer :");
+                        ui.add(egui::TextEdit::singleline(&mut self.extra).desired_width(300.0).hint_text("ex : adb, java"));
+                    });
+                    ui.label(
+                        RichText::new("Pendant l'opération, ces process sont refermés à chaque tentative (utile s'ils se relancent tout seuls, comme adb).")
+                            .small()
+                            .color(GREY),
+                    );
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("⚙ Service Windows à arrêter pendant l'opération :");
+                ui.add(egui::TextEdit::singleline(&mut self.service).desired_width(220.0).hint_text("optionnel"));
+                if !self.service.trim().is_empty() && !self.is_admin {
+                    ui.colored_label(ORANGE, "nécessite l'admin");
+                }
+            });
+            ui.add_space(10.0);
+
+            let src = PathBuf::from(self.src.trim());
+            let problem = if self.packaged {
+                Some("Bloqué : relance LinkMover hors du conteneur (bandeau rouge en haut).".to_string())
+            } else if self.src.trim().is_empty() {
+                Some("Choisis un dossier.".to_string())
+            } else if !src.is_dir() {
+                Some("Ce dossier n'existe pas.".into())
+            } else if ops::is_reparse(&src) {
+                Some("Ce dossier est déjà une jonction.".into())
+            } else if let Some(w) = ops::forbidden(&src) {
+                Some(format!("Refusé : {w}."))
+            } else if self.dest_name.trim().is_empty() {
+                Some("Donne un nom au dossier de destination.".into())
+            } else {
+                None
+            };
+            ui.horizontal(|ui| {
+                let btn = egui::Button::new(RichText::new("🚀 Déplacer et créer la jonction").size(16.0));
+                if ui.add_enabled(problem.is_none(), btn).clicked() {
+                    self.confirm = Some(Confirm::Move);
+                }
+                if let Some(p) = &problem {
+                    ui.colored_label(ORANGE, p);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Étapes : sauvegarde (option) → copie → vérification (nombre de fichiers + octets) → l'original est renommé → \
+                     jonction → l'original est supprimé. Si une étape échoue, rien n'est supprimé et l'original est remis en place.",
+                )
+                .small()
+                .color(GREY),
+            );
+        });
+    }
+
+    fn launch_move(&mut self) {
+        self.save_settings();
+        let opts = MoveOpts {
+            source: PathBuf::from(self.src.trim()),
+            dest: self.dest_path(),
+            backup_root: self.backup.then(|| PathBuf::from(self.dest_root.trim()).join("Backups")),
+            blockers: Blockers { kill: self.kill, names: self.checked_names(), service: self.service.clone() },
+        };
+        self.start("Déplacement", move |w| jobs::do_move(w, opts));
+        self.tab = Tab::History;
+    }
+
+    // -------------------------------------------------------------- Liaisons
+
+    fn tab_history(&mut self, ui: &mut egui::Ui) {
+        let running = self.running();
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("📥 Importer les jonctions existantes")
+                    .on_hover_text("Cherche dans ton profil les jonctions qui pointent vers un autre disque")
+                    .clicked()
+                {
+                    self.start("Import des jonctions", jobs::do_import);
+                }
+                if ui.button("📂 Fichier d'historique").clicked() {
+                    open_in_explorer(&history::file());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Pour annuler :");
+                ui.checkbox(&mut self.r_kill, "fermer les applis liées");
+                ui.checkbox(&mut self.r_delete_target, "supprimer la copie sur l'autre disque ensuite");
+                ui.label("service à arrêter :");
+                ui.add(egui::TextEdit::singleline(&mut self.r_service).desired_width(160.0).hint_text("optionnel"));
+            });
+        });
+        ui.separator();
+
+        let entries = self.worker.history.lock().unwrap().clone();
+        if entries.is_empty() {
+            ui.label(RichText::new("Aucune liaison. Clique « Importer les jonctions existantes » pour retrouver celles déjà créées.").color(GREY));
+        }
+        let mut action: Option<Confirm> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for e in entries.iter().rev() {
+                let st = e.status();
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        match st {
+                            Status::Active => ui.colored_label(GREEN, "● Active"),
+                            Status::Restored => ui.colored_label(GREY, "○ Annulée"),
+                            Status::Broken => ui.colored_label(RED, "⚠ Cassée / absente"),
+                        };
+                        ui.label(RichText::new(&e.date).color(GREY));
+                        ui.label(ops::human(e.bytes));
+                        if let Some(r) = &e.restored {
+                            ui.label(RichText::new(format!("annulée le {r}")).color(GREY));
+                        }
+                    });
+                    ui.label(RichText::new(format!("{}  →  {}", e.source, e.target)).monospace());
+                    if let Some(b) = &e.backup {
+                        ui.label(RichText::new(format!("💾 sauvegarde : {b}")).small().color(GREY));
+                    }
+                    ui.add_enabled_ui(!running && !self.packaged, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("📂 Ouvrir").clicked() {
+                                open_in_explorer(Path::new(&e.target));
+                            }
+                            if st == Status::Active && ui.small_button("↩ Annuler (remettre en place)").clicked() {
+                                action = Some(Confirm::Restore { id: e.id, from_backup: false, names: Vec::new() });
+                            }
+                            if e.backup.is_some() {
+                                if ui.small_button("⏪ Restaurer la sauvegarde").clicked() {
+                                    action = Some(Confirm::Restore { id: e.id, from_backup: true, names: Vec::new() });
+                                }
+                                if ui.small_button("🗑 Supprimer la sauvegarde").clicked() {
+                                    action = Some(Confirm::DeleteBackup(e.id));
+                                }
+                            }
+                            if st != Status::Active && ui.small_button("✖ Retirer de la liste").clicked() {
+                                action = Some(Confirm::Forget(e.id));
+                            }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(mut a) = action {
+            if let Confirm::Restore { id, names, .. } = &mut a {
+                if self.r_kill {
+                    if let Some(e) = entries.iter().find(|x| x.id == *id) {
+                        let mut n: Vec<String> = procs::related(Path::new(&e.source), Some(Path::new(&e.target)), "")
+                            .iter()
+                            .map(|p| procs::stem_of(&p.name))
+                            .collect();
+                        n.sort();
+                        n.dedup();
+                        *names = n;
+                    }
+                }
+            }
+            self.confirm = Some(a);
+        }
+    }
+
+    // -------------------------------------------------------------- Journal
+
+    fn tab_log(&mut self, ui: &mut egui::Ui) {
+        let log = self.worker.shared.lock().unwrap().log.clone();
+        ui.horizontal(|ui| {
+            if ui.button("Effacer").clicked() {
+                self.worker.shared.lock().unwrap().log.clear();
+            }
+            if ui.button("Copier").clicked() {
+                let txt: Vec<String> = log.iter().map(|(_, l)| l.clone()).collect();
+                ui.ctx().copy_text(txt.join("\n"));
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            for (lvl, line) in &log {
+                let c = match lvl {
+                    Level::Info => Color32::LIGHT_GRAY,
+                    Level::Ok => GREEN,
+                    Level::Warn => ORANGE,
+                    Level::Err => RED,
+                };
+                ui.label(RichText::new(line).monospace().color(c));
+            }
+        });
+    }
+
+    // -------------------------------------------------------------- confirmation
+
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.confirm else { return };
+        let entries = self.worker.history.lock().unwrap().clone();
+        let find = |id: u64| entries.iter().find(|e| e.id == id).cloned();
+        let mut lines: Vec<(Color32, String)> = Vec::new();
+        let title;
+        match c {
+            Confirm::Move => {
+                title = "Déplacer ce dossier ?";
+                lines.push((Color32::WHITE, format!("{}\n→ {}", self.src.trim(), self.dest_path().display())));
+                lines.push((GREY, format!("Sauvegarde avant : {}", if self.backup { "oui" } else { "non" })));
+                let n = self.checked_names();
+                if self.kill && !n.is_empty() {
+                    lines.push((ORANGE, format!("Ces applis seront fermées de force : {}", n.join(", "))));
+                }
+                if !self.service.trim().is_empty() {
+                    lines.push((GREY, format!("Service arrêté pendant l'opération : {}", self.service.trim())));
+                }
+            }
+            Confirm::Restore { id, from_backup, names } => {
+                let Some(e) = find(*id) else { self.confirm = None; return };
+                if *from_backup {
+                    title = "Restaurer la sauvegarde ?";
+                    lines.push((Color32::WHITE, format!("{}\n→ {}", e.backup.clone().unwrap_or_default(), e.source)));
+                    lines.push((ORANGE, "Le contenu actuel est gardé à côté (.__avant-restauration-…) ou, si c'est une jonction, la jonction est retirée.".into()));
+                } else {
+                    title = "Annuler cette liaison ?";
+                    lines.push((Color32::WHITE, format!("{}\n→ {}", e.target, e.source)));
+                    lines.push((GREY, format!("Il faut {} de libre sur {}", ops::human(e.bytes), ops::drive_of(Path::new(&e.source)))));
+                    if self.r_delete_target {
+                        lines.push((ORANGE, format!("La copie {} sera supprimée ensuite.", e.target)));
+                    }
+                }
+                if self.r_kill && !names.is_empty() {
+                    lines.push((ORANGE, format!("Ces applis seront fermées de force : {}", names.join(", "))));
+                }
+            }
+            Confirm::DeleteBackup(id) => {
+                let Some(e) = find(*id) else { self.confirm = None; return };
+                title = "Supprimer la sauvegarde ?";
+                lines.push((RED, format!("{}\nsera supprimée définitivement.", e.backup.unwrap_or_default())));
+            }
+            Confirm::Forget(id) => {
+                let Some(e) = find(*id) else { self.confirm = None; return };
+                title = "Retirer de la liste ?";
+                lines.push((GREY, format!("{} → {}\n(aucun fichier n'est touché)", e.source, e.target)));
+            }
+        }
+        let mut decision: Option<bool> = None;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                for (c, l) in &lines {
+                    ui.colored_label(*c, l);
+                    ui.add_space(4.0);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Confirmer").strong()).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("Annuler").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        match decision {
+            Some(true) => {
+                let c = self.confirm.take().unwrap();
+                match c {
+                    Confirm::Move => self.launch_move(),
+                    Confirm::Restore { id, from_backup, names } => {
+                        let o = RestoreOpts {
+                            id,
+                            from_backup,
+                            delete_target: self.r_delete_target,
+                            blockers: Blockers { kill: self.r_kill, names, service: self.r_service.clone() },
+                        };
+                        self.start(if from_backup { "Restauration de la sauvegarde" } else { "Annulation de la liaison" }, move |w| {
+                            jobs::do_restore(w, o)
+                        });
+                    }
+                    Confirm::DeleteBackup(id) => self.start("Suppression de la sauvegarde", move |w| jobs::do_delete_backup(w, id)),
+                    Confirm::Forget(id) => {
+                        let mut h = self.worker.history.lock().unwrap();
+                        h.retain(|e| e.id != id);
+                        history::save(&h);
+                    }
+                }
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Scan => self.tab_scan(ui),
+            Tab::Move => self.tab_move(ui),
+            Tab::History => self.tab_history(ui),
+            Tab::Log => self.tab_log(ui),
+        });
+        self.confirm_window(&ctx);
+    }
+}
+
+// ------------------------------------------------------------------ utilitaires
+
+const GENERIC: &[&str] = &["cache", "data", "user data", "local", "roaming", "models", "blobs", "config", "temp", "files"];
+
+/// "…\uv\cache" -> "uv-cache", "…\.gradle" -> "gradle", "…\Roaming\Vortex" -> "Vortex"
+fn suggested_name(p: &Path) -> String {
+    let leaf = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let parent = p.parent().and_then(|x| x.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let base = if GENERIC.contains(&leaf.to_lowercase().as_str()) && !parent.is_empty() {
+        format!("{parent}-{leaf}")
+    } else {
+        leaf
+    };
+    base.trim_start_matches('.').to_string()
+}
+
+fn quick_paths() -> Vec<(&'static str, String)> {
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+    vec![
+        ("Profil", profile.clone()),
+        ("AppData\\Local", format!(r"{profile}\AppData\Local")),
+        ("AppData\\Roaming", format!(r"{profile}\AppData\Roaming")),
+        ("ProgramData", r"C:\ProgramData".into()),
+        ("C:\\", r"C:\".into()),
+    ]
+}
+
+/// Utilise les polices de Windows : Segoe UI pour le texte, Segoe UI Symbol / Emoji pour les
+/// icônes (les polices intégrées d'egui n'ont pas les emojis -> carrés).
+fn setup_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()) + r"\Fonts";
+    let mut fonts = FontDefinitions::default();
+    let mut load = |name: &str, file: &str| -> bool {
+        match std::fs::read(format!(r"{dir}\{file}")) {
+            Ok(bytes) => {
+                fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let text = load("segoe", "segoeui.ttf");
+    let sym = load("segoe-symbol", "seguisym.ttf");
+    let emoji = load("segoe-emoji", "seguiemj.ttf");
+    for (family, front) in [(FontFamily::Proportional, true), (FontFamily::Monospace, false)] {
+        let list = fonts.families.entry(family).or_default();
+        if front && text {
+            list.insert(0, "segoe".into());
+        }
+        if sym {
+            list.push("segoe-symbol".into());
+        }
+        if emoji {
+            list.push("segoe-emoji".into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn open_in_explorer(p: &Path) {
+    let _ = std::process::Command::new("explorer").arg(p).spawn();
+}
+
+/// Relance l'exe via explorer.exe, qui le démarre hors du conteneur MSIX.
+fn relaunch_outside() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    std::process::Command::new("explorer.exe").arg(exe).spawn().is_ok()
+}
+
+/// Relance l'app en admin. La demande UAC est rattachée à notre fenêtre (sinon Windows
+/// l'ouvre en arrière-plan et elle ne fait que clignoter dans la barre des tâches).
+/// L'appel bloque jusqu'à la réponse : il tourne dans un thread pour ne pas figer l'interface.
+fn relaunch_admin(w: Worker) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe {
+        let h = GetActiveWindow();
+        if h.is_null() { GetForegroundWindow() } else { h }
+    } as isize;
+    std::thread::spawn(move || {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let Ok(exe) = std::env::current_exe() else { return };
+        let dir_s = exe.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let op = ops::wide("runas");
+        let file = ops::wide(&exe.display().to_string());
+        let dir = ops::wide(&dir_s);
+        let r = unsafe {
+            ShellExecuteW(hwnd as _, op.as_ptr(), file.as_ptr(), std::ptr::null(), dir.as_ptr(), SW_SHOWNORMAL)
+        } as isize;
+        if r > 32 {
+            w.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if r == 5 {
+            // Annulé par l'utilisateur… ou fenêtre UAC (consent.exe) qui a planté.
+            w.log(
+                Level::Warn,
+                "Passage en admin annulé. Si la fenêtre UAC n'est jamais apparue, elle a planté (bug Windows) : \
+                 redémarre le PC, ou lance LinkMover via le Gestionnaire des tâches > Fichier > Exécuter une \
+                 nouvelle tâche > coche « Créer cette tâche avec des privilèges d'administration ».",
+            );
+            w.shared.lock().unwrap().last = Some(Err(
+                "Admin annulé. Fenêtre UAC jamais affichée ? Voir le Journal pour la solution.".into(),
+            ));
+            w.ctx.request_repaint();
+        } else {
+            w.log(Level::Err, format!("Impossible de relancer en admin (code {r})."));
+            w.shared.lock().unwrap().last = Some(Err(format!("Relance en admin impossible (code {r}).")));
+            w.ctx.request_repaint();
+        }
+    });
+}
