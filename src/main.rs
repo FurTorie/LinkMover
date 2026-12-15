@@ -104,6 +104,9 @@ struct App {
     dest_name: String,
     backup: bool,
     kill: bool,
+    force: bool,
+    /// Programmes qui bloquent le dossier, relevés à l'ouverture de la confirmation.
+    lockers: String,
     procs: Vec<(procs::Proc, bool)>,
     extra: String,
     service: String,
@@ -142,6 +145,8 @@ impl App {
             dest_name: String::new(),
             backup: s.backup,
             kill: s.kill,
+            force: false,
+            lockers: String::new(),
             procs: Vec::new(),
             extra: String::new(),
             service: String::new(),
@@ -543,6 +548,11 @@ impl App {
                     );
                 });
             }
+            ui.checkbox(&mut self.force, "💪 Forcer : fermer tout programme qui bloque le dossier")
+                .on_hover_text(
+                    "Au moment de la bascule, LinkMover demande à Windows quels programmes ont un fichier du dossier ouvert \
+                     et les ferme, même s'ils ne sont pas dans la liste ci-dessus. Les programmes système ne sont jamais fermés.",
+                );
             ui.horizontal(|ui| {
                 ui.label("⚙ Service Windows à arrêter pendant l'opération :");
                 ui.add(egui::TextEdit::singleline(&mut self.service).desired_width(220.0).hint_text("optionnel"));
@@ -568,9 +578,25 @@ impl App {
             } else {
                 None
             };
+            let dst = self.dest_path();
+            if problem.is_none() && dst.is_dir() && std::fs::read_dir(&dst).map(|mut d| d.next().is_some()).unwrap_or(false) {
+                ui.colored_label(
+                    ORANGE,
+                    format!("↻ Une copie existe déjà dans {} : elle sera reprise, seul ce qui manque est copié.", dst.display()),
+                );
+            }
             ui.horizontal(|ui| {
                 let btn = egui::Button::new(RichText::new("🚀 Déplacer et créer la jonction").size(16.0));
                 if ui.add_enabled(problem.is_none(), btn).clicked() {
+                    self.lockers = if self.force {
+                        let (ok, keep) = procs::lockers(&src);
+                        let mut v: Vec<String> = ok.iter().chain(keep.iter()).map(|p| p.name.clone()).collect();
+                        v.sort();
+                        v.dedup();
+                        v.join(", ")
+                    } else {
+                        String::new()
+                    };
                     self.confirm = Some(Confirm::Move);
                 }
                 if let Some(p) = &problem {
@@ -580,8 +606,9 @@ impl App {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Étapes : sauvegarde (option) → copie → vérification (nombre de fichiers + octets) → l'original est renommé → \
-                     jonction → l'original est supprimé. Si une étape échoue, rien n'est supprimé et l'original est remis en place.",
+                    "Étapes : sauvegarde (option) → copie → l'original est renommé (plus rien ne peut écrire dedans) → \
+                     synchro finale et vérification exacte (nombre de fichiers + octets) → jonction → l'original est supprimé. \
+                     Si une étape échoue, rien n'est supprimé et l'original est remis en place ; une copie interrompue est reprise au prochain essai.",
                 )
                 .small()
                 .color(GREY),
@@ -596,6 +623,7 @@ impl App {
             dest: self.dest_path(),
             backup_root: self.backup.then(|| PathBuf::from(self.dest_root.trim()).join("Backups")),
             blockers: Blockers { kill: self.kill, names: self.checked_names(), service: self.service.clone() },
+            force: self.force,
         };
         self.start("Déplacement", move |w| jobs::do_move(w, opts));
         self.tab = Tab::History;
@@ -743,6 +771,16 @@ impl App {
                 }
                 if !self.service.trim().is_empty() {
                     lines.push((GREY, format!("Service arrêté pendant l'opération : {}", self.service.trim())));
+                }
+                if self.force {
+                    lines.push((
+                        ORANGE,
+                        if self.lockers.is_empty() {
+                            "Forcer : aucun programme ne bloque le dossier pour l'instant.".to_string()
+                        } else {
+                            format!("Forcer : ces programmes bloquent le dossier en ce moment et seront fermés si besoin : {}", self.lockers)
+                        },
+                    ));
                 }
             }
             Confirm::Restore { id, from_backup, names } => {

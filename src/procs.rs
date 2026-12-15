@@ -163,6 +163,54 @@ pub fn kill_matching(names: &[String], folder: &Path, also: Option<&Path>) -> us
     n
 }
 
+/// Process qui ont réellement un fichier du dossier ouvert, d'après Windows (Restart Manager).
+/// Renvoie (ceux qu'on peut fermer, ceux qu'on ne touche pas : système, LinkMover lui-même).
+pub fn lockers(folder: &Path) -> (Vec<Proc>, Vec<Proc>) {
+    use windows_sys::Win32::System::RestartManager::*;
+    let mut files = Vec::new();
+    crate::ops::list_files(folder, 20_000, &mut files);
+    let mut pids: Vec<u32> = Vec::new();
+    for chunk in files.chunks(1000) {
+        unsafe {
+            let mut session = 0u32;
+            let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+            if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
+                break;
+            }
+            let wide: Vec<Vec<u16>> = chunk.iter().map(|f| crate::ops::wide(&f.to_string_lossy())).collect();
+            let ptrs: Vec<*const u16> = wide.iter().map(|w| w.as_ptr()).collect();
+            if RmRegisterResources(session, ptrs.len() as u32, ptrs.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) == 0 {
+                let mut infos: Vec<RM_PROCESS_INFO> = Vec::new();
+                let mut needed = 0u32;
+                let mut count = 0u32;
+                let mut reasons = 0u32;
+                // 234 = ERROR_MORE_DATA : on agrandit le tableau et on recommence.
+                for _ in 0..3 {
+                    infos.resize_with(needed.max(16) as usize, || std::mem::zeroed());
+                    count = infos.len() as u32;
+                    let r = RmGetList(session, &mut needed, &mut count, infos.as_mut_ptr(), &mut reasons);
+                    if r == 0 {
+                        break;
+                    }
+                    count = 0;
+                    if r != 234 {
+                        break;
+                    }
+                }
+                pids.extend(infos[..count as usize].iter().map(|i| i.Process.dwProcessId));
+            }
+            RmEndSession(session);
+        }
+    }
+    pids.sort();
+    pids.dedup();
+    let (mut ok, mut keep) = (Vec::new(), Vec::new());
+    for p in list().into_iter().filter(|p| pids.binary_search(&p.pid).is_ok()) {
+        if is_protected(&p) { keep.push(p) } else { ok.push(p) }
+    }
+    (ok, keep)
+}
+
 /// Un des process parents est-il une app MSIX (exe dans C:\Program Files\WindowsApps) ?
 pub fn ancestor_in_windowsapps() -> bool {
     let mut parents = std::collections::HashMap::new();

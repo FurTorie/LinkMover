@@ -118,6 +118,49 @@ fn stats_rec(p: &Path, s: &mut Stats) {
     }
 }
 
+/// Octets qu'il reste à écrire pour que `dst` soit une copie de `src` : les fichiers déjà
+/// identiques ne comptent pas (copie reprise), un fichier remplacé ne compte que sa différence.
+pub fn bytes_to_copy(src: &Path, dst: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(src) else { return 0 };
+    let mut n = 0u64;
+    for e in rd.flatten() {
+        let Ok(m) = e.metadata() else { continue };
+        if m.file_attributes() & REPARSE != 0 {
+            continue;
+        }
+        let dp = dst.join(e.file_name());
+        if m.is_dir() {
+            n += bytes_to_copy(&e.path(), &dp);
+        } else {
+            match fs::metadata(&dp) {
+                Ok(d) if d.len() == m.len() && d.modified().ok() == m.modified().ok() => {}
+                Ok(d) => n += m.len().saturating_sub(d.len()),
+                Err(_) => n += m.len(),
+            }
+        }
+    }
+    n
+}
+
+/// Tous les fichiers d'un dossier (sans suivre les liens), au plus `max`.
+pub fn list_files(p: &Path, max: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(p) else { return };
+    for e in rd.flatten() {
+        if out.len() >= max {
+            return;
+        }
+        let Ok(m) = e.metadata() else { continue };
+        if m.file_attributes() & REPARSE != 0 {
+            continue;
+        }
+        if m.is_dir() {
+            list_files(&e.path(), max, out);
+        } else {
+            out.push(e.path());
+        }
+    }
+}
+
 /// Copie récursive. Les fichiers identiques (taille + date) sont sautés, ce qui rend
 /// la copie reprenable. `mirror` supprime dans `dst` ce qui n'existe plus dans `src`.
 pub fn copy_tree(src: &Path, dst: &Path, mirror: bool, prog: &Progress) -> Result<(), String> {
