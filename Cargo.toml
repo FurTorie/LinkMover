@@ -16,3 +16,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Copie de winit 0.30.13 corrigée : une fenêtre glissée entre deux écrans d'échelles
+# différentes (125 % / 100 %…) grossissait en boucle. Voir vendor/winit/LINKMOVER.md.
+[patch.crates-io]
+winit = { path = "vendor/winit" }
