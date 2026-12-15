@@ -63,8 +63,21 @@ pub struct MoveOpts {
     pub dest: PathBuf,
     pub backup_root: Option<PathBuf>,
     pub blockers: Blockers,
-    /// Fermer tout programme que Windows signale comme bloquant le dossier.
-    pub force: bool,
+    pub force: Force,
+}
+
+/// « Forcer » : fermer les programmes que Windows signale comme bloquant le dossier.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Force {
+    pub on: bool,
+    /// Y compris les morceaux de l'interface de Windows qui redémarrent seuls (Explorateur…).
+    pub shell: bool,
+}
+
+impl Force {
+    pub const OFF: Force = Force { on: false, shell: false };
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ON: Force = Force { on: true, shell: false };
 }
 
 pub struct RestoreOpts {
@@ -174,7 +187,7 @@ fn names_of(p: &[procs::Proc]) -> String {
 
 /// Renomme en réessayant. `force` : à chaque échec, demande à Windows quels programmes ont
 /// un fichier du dossier ouvert et les ferme.
-fn rename_retry(w: &Worker, from: &Path, to: &Path, force: bool, retry: impl Fn()) -> Result<(), String> {
+fn rename_retry(w: &Worker, from: &Path, to: &Path, force: Force, retry: impl Fn()) -> Result<(), String> {
     let mut last = String::new();
     for i in 0..12 {
         match fs::rename(from, to) {
@@ -185,14 +198,21 @@ fn rename_retry(w: &Worker, from: &Path, to: &Path, force: bool, retry: impl Fn(
                     w.log(Level::Warn, format!("Dossier verrouillé ({last}), nouvelles tentatives…"));
                 }
                 retry();
-                if force {
-                    let (ok, keep) = procs::lockers(from);
+                if force.on {
+                    let (ok, keep) = procs::lockers(from, force.shell);
                     if !ok.is_empty() {
                         w.log(Level::Warn, format!("Forcer : fermeture de {}", names_of(&ok)));
                         for p in &ok {
                             procs::kill(p.pid);
                         }
-                        sleep(Duration::from_millis(1000));
+                        // Certains (Explorateur, menu Démarrer…) redémarrent et rouvrent leurs
+                        // fichiers en moins d'une seconde : on retente le renommage aussitôt.
+                        for _ in 0..150 {
+                            if fs::rename(from, to).is_ok() {
+                                return Ok(());
+                            }
+                            sleep(Duration::from_millis(20));
+                        }
                     }
                     if !keep.is_empty() && i == 0 {
                         w.log(Level::Warn, format!("Bloqué aussi par des programmes système, non fermés : {}", names_of(&keep)));
@@ -202,7 +222,7 @@ fn rename_retry(w: &Worker, from: &Path, to: &Path, force: bool, retry: impl Fn(
             }
         }
     }
-    let (ok, keep) = procs::lockers(from);
+    let (ok, keep) = procs::lockers(from, false);
     let who = names_of(&[ok, keep].concat());
     let who = if who.is_empty() {
         "Windows ne voit aucun fichier ouvert : c'est peut-être une fenêtre de l'Explorateur ou une invite de commandes ouverte dans ce dossier.".to_string()
@@ -212,7 +232,13 @@ fn rename_retry(w: &Worker, from: &Path, to: &Path, force: bool, retry: impl Fn(
     Err(format!(
         "{} reste verrouillé : {last}. {who} {}",
         from.display(),
-        if force { "" } else { "Coche « Forcer » pour les fermer automatiquement, puis relance : la copie déjà faite est reprise." }
+        if force.shell {
+            ""
+        } else if force.on {
+            "Si ce sont des programmes de Windows, coche aussi « Forcer aussi Windows »."
+        } else {
+            "Coche « Forcer » pour les fermer automatiquement, puis relance : la copie déjà faite est reprise."
+        }
     ))
 }
 
@@ -241,7 +267,7 @@ fn check_space(path: &Path, needed: u64) -> Result<(), String> {
 /// échouer. On la crée donc sous un nom temporaire, puis on la renomme d'un coup.
 /// Si un programme a recréé `src` entre-temps (un cache, par exemple), son contenu, plus récent,
 /// est versé dans `dst` avant de mettre la jonction à sa place.
-fn place_junction(w: &Worker, src: &Path, dst: &Path, force: bool, retry: &impl Fn()) -> Result<(), String> {
+fn place_junction(w: &Worker, src: &Path, dst: &Path, force: Force, retry: &impl Fn()) -> Result<(), String> {
     let tmp = with_suffix(src, ".__jonction");
     if ops::is_reparse(&tmp) {
         let _ = fs::remove_dir(&tmp);
@@ -316,6 +342,9 @@ pub fn do_move(w: &Worker, o: MoveOpts) -> Result<String, String> {
     if svc_stopped {
         start_service(w, &o.blockers.service);
     }
+    if o.force.shell && procs::ensure_explorer() {
+        w.log(Level::Info, "Explorateur relancé");
+    }
     r
 }
 
@@ -384,8 +413,8 @@ fn move_inner(w: &Worker, o: &MoveOpts) -> Result<String, String> {
     if let Err(e) = &final_sync {
         // Un programme garde encore des fichiers ouverts (le renommage l'autorise s'il les a
         // ouverts en partage « suppression », comme le pilote NVIDIA avec son cache).
-        let (ok, keep) = procs::lockers(&old);
-        if o.force && !ok.is_empty() {
+        let (ok, keep) = procs::lockers(&old, o.force.shell);
+        if o.force.on && !ok.is_empty() {
             w.log(Level::Warn, format!("Forcer : fermeture de {}", names_of(&ok)));
             for p in &ok {
                 procs::kill(p.pid);
@@ -394,7 +423,7 @@ fn move_inner(w: &Worker, o: &MoveOpts) -> Result<String, String> {
             final_sync = copy_verified(w, &old, dst, "Synchro finale", true, || {});
         } else if !ok.is_empty() || !keep.is_empty() {
             let who = names_of(&[ok, keep].concat());
-            let hint = if o.force { "" } else { " Coche « Forcer » pour les fermer automatiquement." };
+            let hint = if o.force.on { "" } else { " Coche « Forcer » pour les fermer automatiquement." };
             final_sync = Err(format!("{e} Programmes qui gardent des fichiers ouverts : {who}.{hint}"));
         }
     }
@@ -505,7 +534,7 @@ fn restore_inner(w: &Worker, o: &RestoreOpts) -> Result<String, String> {
         w.log(Level::Ok, "Jonction retirée (les fichiers sur l'autre disque ne sont pas touchés)");
     } else if source.exists() {
         let keep = with_suffix(&source, &format!(".__avant-restauration-{}", ops::now_stamp()));
-        rename_retry(w, &source, &keep, false, &retry)?;
+        rename_retry(w, &source, &keep, Force::OFF, &retry)?;
         w.log(Level::Info, format!("Ancien dossier gardé dans {}", keep.display()));
     }
     if let Err(er) = fs::rename(&tmp, &source) {
@@ -645,7 +674,7 @@ mod tests {
                 dest: dest_root.join("MonApp"),
                 backup_root: Some(dest_root.join("Backups")),
                 blockers: Blockers::default(),
-                force: false,
+                force: Force::OFF,
             },
         );
         print_log(&w);
@@ -687,7 +716,7 @@ mod tests {
         assert!(!bk.exists());
 
         // 5. Refus : déjà une jonction / destination dans la source
-        let r = do_move(&w, MoveOpts { source: src.clone(), dest: src.join("x"), backup_root: None, blockers: Blockers::default(), force: false });
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: src.join("x"), backup_root: None, blockers: Blockers::default(), force: Force::OFF });
         assert!(r.is_err());
 
         let _ = ops::remove_any(&base);
@@ -710,7 +739,7 @@ mod tests {
         let w = worker();
         let r = do_move(
             &w,
-            MoveOpts { source: src.clone(), dest: base.join("I").join("Verrou"), backup_root: None, blockers: Blockers::default(), force: false },
+            MoveOpts { source: src.clone(), dest: base.join("I").join("Verrou"), backup_root: None, blockers: Blockers::default(), force: Force::OFF },
         );
         print_log(&w);
         let _ = child.kill();
@@ -737,7 +766,7 @@ mod tests {
         fs::write(dst.join("sub").join("b.bin"), vec![7u8; 100_000]).unwrap();
         assert_eq!(ops::bytes_to_copy(&src, &dst), 200_000, "seul ce qui manque compte");
         let w = worker();
-        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: false });
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: Force::OFF });
         print_log(&w);
         r.expect("reprise");
         assert!(w.shared.lock().unwrap().log.iter().any(|(_, l)| l.contains("Copie partielle trouvée")));
@@ -774,7 +803,7 @@ mod tests {
             })
         };
         let w = worker();
-        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: false });
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: Force::OFF });
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         writer.join().unwrap();
         print_log(&w);
@@ -821,7 +850,7 @@ mod tests {
         let w = worker();
         // Sans Forcer : la copie saute le fichier verrouillé au lieu de s'arrêter, puis l'échec
         // est propre (le fichier ouvert empêche aussi de renommer le dossier) et nomme le programme.
-        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: false });
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: Force::OFF });
         print_log(&w);
         let e = r.expect_err("doit échouer sans Forcer");
         assert!(e.contains("pwsh") && e.contains("Forcer"), "{e}");
@@ -829,7 +858,7 @@ mod tests {
         assert!(!ops::is_reparse(&src) && f.exists());
         // Avec Forcer : réussi.
         let w = worker();
-        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: true });
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: Force::ON });
         print_log(&w);
         let _ = child.kill();
         let _ = child.wait();
@@ -856,7 +885,7 @@ mod tests {
         let mut seen = false;
         for _ in 0..40 {
             sleep(Duration::from_millis(250));
-            if procs::lockers(&src).0.iter().any(|p| p.pid == child.id()) {
+            if procs::lockers(&src, false).0.iter().any(|p| p.pid == child.id()) {
                 seen = true;
                 break;
             }
@@ -864,7 +893,7 @@ mod tests {
         assert!(seen, "Windows doit signaler pwsh comme bloquant");
         let w = worker();
         let dst = base.join("I").join("Bloque");
-        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: true });
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: Force::ON });
         print_log(&w);
         let killed = child.try_wait().unwrap().is_some();
         let _ = child.kill();

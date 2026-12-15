@@ -101,6 +101,38 @@ fn folder_keys(folder: &Path) -> Vec<String> {
     keys
 }
 
+/// Morceaux de l'interface de Windows qui redémarrent tout seuls (ou que LinkMover relance) :
+/// les seuls programmes de Windows que « Forcer aussi Windows » a le droit de fermer.
+/// Jamais le noyau, les services, la session ou la sécurité (System, csrss, winlogon, lsass,
+/// svchost, dwm…).
+const SHELL: &[&str] = &[
+    "explorer",
+    "startmenuexperiencehost",
+    "shellexperiencehost",
+    "shellhost",
+    "searchhost",
+    "textinputhost",
+    "applicationframehost",
+    "crossdeviceresume",
+    "systemsettings",
+];
+
+pub fn is_restartable_shell(p: &Proc) -> bool {
+    let exe = p.exe.to_lowercase();
+    p.pid > 4 && SHELL.contains(&stem(&p.name).as_str()) && (exe.is_empty() || exe.starts_with(r"c:\windows\"))
+}
+
+/// Relance l'Explorateur s'il ne tourne plus (Windows le fait souvent lui-même : on attend un peu).
+pub fn ensure_explorer() -> bool {
+    for _ in 0..10 {
+        if list().iter().any(|p| stem(&p.name) == "explorer") {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    std::process::Command::new("explorer.exe").spawn().is_ok()
+}
+
 fn is_protected(p: &Proc) -> bool {
     let exe = p.exe.to_lowercase();
     p.pid <= 4
@@ -165,7 +197,9 @@ pub fn kill_matching(names: &[String], folder: &Path, also: Option<&Path>) -> us
 
 /// Process qui ont réellement un fichier du dossier ouvert, d'après Windows (Restart Manager).
 /// Renvoie (ceux qu'on peut fermer, ceux qu'on ne touche pas : système, LinkMover lui-même).
-pub fn lockers(folder: &Path) -> (Vec<Proc>, Vec<Proc>) {
+/// `shell` : les morceaux de l'interface de Windows qui redémarrent seuls passent du côté
+/// « peut être fermé ».
+pub fn lockers(folder: &Path, shell: bool) -> (Vec<Proc>, Vec<Proc>) {
     use windows_sys::Win32::System::RestartManager::*;
     let mut files = Vec::new();
     crate::ops::list_files(folder, 20_000, &mut files);
@@ -206,7 +240,7 @@ pub fn lockers(folder: &Path) -> (Vec<Proc>, Vec<Proc>) {
     pids.dedup();
     let (mut ok, mut keep) = (Vec::new(), Vec::new());
     for p in list().into_iter().filter(|p| pids.binary_search(&p.pid).is_ok()) {
-        if is_protected(&p) { keep.push(p) } else { ok.push(p) }
+        if is_protected(&p) && !(shell && is_restartable_shell(&p)) { keep.push(p) } else { ok.push(p) }
     }
     (ok, keep)
 }
@@ -247,4 +281,26 @@ pub fn ancestor_in_windowsapps() -> bool {
 
 pub fn stem_of(name: &str) -> String {
     stem(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(pid: u32, name: &str, exe: &str) -> Proc {
+        Proc { pid, name: name.into(), exe: exe.into() }
+    }
+
+    #[test]
+    fn only_restartable_shell_parts_of_windows() {
+        assert!(is_restartable_shell(&p(2764, "explorer.exe", r"C:\WINDOWS\Explorer.EXE")));
+        assert!(is_restartable_shell(&p(15824, "StartMenuExperienceHost.exe", r"C:\Windows\SystemApps\X\StartMenuExperienceHost.exe")));
+        assert!(is_restartable_shell(&p(19628, "TextInputHost.exe", r"C:\WINDOWS\SystemApps\Y\TextInputHost.exe")));
+        // Jamais : noyau, session, sécurité, services, compositeur.
+        for (pid, n) in [(4, "System"), (900, "csrss.exe"), (901, "winlogon.exe"), (902, "lsass.exe"), (903, "svchost.exe"), (904, "dwm.exe")] {
+            assert!(!is_restartable_shell(&p(pid, n, &format!(r"C:\Windows\System32\{n}"))), "{n}");
+        }
+        // Un faux « explorer.exe » hors de Windows n'est pas l'Explorateur.
+        assert!(!is_restartable_shell(&p(5000, "explorer.exe", r"D:\jeux\explorer.exe")));
+    }
 }

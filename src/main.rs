@@ -15,7 +15,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 
 use history::Status;
-use jobs::{Blockers, Level, MoveOpts, RestoreOpts, Shared, Worker};
+use jobs::{Blockers, Force, Level, MoveOpts, RestoreOpts, Shared, Worker};
 use ops::Progress;
 
 const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
@@ -105,6 +105,7 @@ struct App {
     backup: bool,
     kill: bool,
     force: bool,
+    force_shell: bool,
     /// Programmes qui bloquent le dossier, relevés à l'ouverture de la confirmation.
     lockers: String,
     /// Programmes de Windows qui bloquent le dossier : LinkMover ne les ferme jamais.
@@ -148,6 +149,7 @@ impl App {
             backup: s.backup,
             kill: s.kill,
             force: false,
+            force_shell: false,
             lockers: String::new(),
             lockers_system: String::new(),
             procs: Vec::new(),
@@ -556,6 +558,16 @@ impl App {
                     "Au moment de la bascule, LinkMover demande à Windows quels programmes ont un fichier du dossier ouvert \
                      et les ferme, même s'ils ne sont pas dans la liste ci-dessus. Les programmes système ne sont jamais fermés.",
                 );
+            if self.force {
+                ui.indent("force_shell", |ui| {
+                    ui.checkbox(&mut self.force_shell, "🪟 Forcer aussi Windows : Explorateur, menu Démarrer, saisie de texte…")
+                        .on_hover_text(
+                            "Pour les dossiers que l'interface de Windows garde ouverts (comme le cache NVIDIA DXCache). \
+                             Seuls des morceaux de l'interface qui redémarrent seuls sont fermés : la barre des tâches \
+                             disparaît quelques secondes puis revient. Le noyau, les services et la sécurité ne sont jamais touchés.",
+                        );
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("⚙ Service Windows à arrêter pendant l'opération :");
                 ui.add(egui::TextEdit::singleline(&mut self.service).desired_width(220.0).hint_text("optionnel"));
@@ -597,7 +609,7 @@ impl App {
                         v.dedup();
                         v.join(", ")
                     };
-                    let (ok, keep) = procs::lockers(&src);
+                    let (ok, keep) = procs::lockers(&src, self.force && self.force_shell);
                     self.lockers = names(&ok);
                     self.lockers_system = names(&keep);
                     self.confirm = Some(Confirm::Move);
@@ -626,7 +638,7 @@ impl App {
             dest: self.dest_path(),
             backup_root: self.backup.then(|| PathBuf::from(self.dest_root.trim()).join("Backups")),
             blockers: Blockers { kill: self.kill, names: self.checked_names(), service: self.service.clone() },
-            force: self.force,
+            force: Force { on: self.force, shell: self.force && self.force_shell },
         };
         self.start("Déplacement", move |w| jobs::do_move(w, opts));
         self.tab = Tab::History;
@@ -779,11 +791,15 @@ impl App {
                     lines.push((
                         RED,
                         format!(
-                            "⚠ Des programmes de Windows gardent des fichiers de ce dossier ouverts : {}. LinkMover ne les ferme \
-                             jamais, même avec « Forcer » : le déplacement échouera sans doute (l'original ne sera pas touché).",
-                            self.lockers_system
+                            "⚠ Des programmes de Windows gardent des fichiers de ce dossier ouverts : {}. LinkMover ne les ferme pas{} : \
+                             le déplacement échouera sans doute (l'original ne sera pas touché).",
+                            self.lockers_system,
+                            if self.force && self.force_shell { " (ce ne sont pas des morceaux de l'interface)" } else { " sans « Forcer aussi Windows »" }
                         ),
                     ));
+                }
+                if self.force && self.force_shell {
+                    lines.push((ORANGE, "La barre des tâches et l'Explorateur vont disparaître quelques secondes, puis revenir.".into()));
                 }
                 if self.force {
                     lines.push((
