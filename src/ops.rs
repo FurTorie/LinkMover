@@ -51,7 +51,9 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 pub fn human(bytes: u64) -> String {
     let b = bytes as f64;
-    if b >= 1024.0 * 1024.0 * 1024.0 {
+    if b >= 1024f64.powi(4) {
+        format!("{:.2} To", b / 1024f64.powi(4))
+    } else if b >= 1024.0 * 1024.0 * 1024.0 {
         format!("{:.2} Go", b / 1024f64.powi(3))
     } else if b >= 1024.0 * 1024.0 {
         format!("{:.0} Mo", b / 1024f64.powi(2))
@@ -422,6 +424,15 @@ pub fn is_packaged() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn human_units() {
+        assert_eq!(super::human(500 << 10), "500 Ko");
+        assert_eq!(super::human(300 << 20), "300 Mo");
+        assert_eq!(super::human(22 << 30), "22.00 Go");
+        assert_eq!(super::human(1023 << 30), "1023.00 Go");
+        assert_eq!(super::human(1260 << 30), "1.23 To", "1260 Go = 1,23 To");
+    }
+
     #[test]
     #[ignore]
     fn packaged_detection() {

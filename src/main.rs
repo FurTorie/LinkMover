@@ -454,16 +454,35 @@ impl App {
             notes.push(format!("☁ {} de fichiers en ligne seulement (OneDrive…), pas sur le disque, non comptés", ops::human(root.cloud_bytes)));
         }
         let scanned_drive = ops::drive_of(&scan.path);
-        if !running && scan.path.to_string_lossy().trim_end_matches('\\').len() == 2 {
-            if let Some((_, free, total)) = self.drives.iter().find(|d| d.0.eq_ignore_ascii_case(&scanned_drive)) {
-                let used = total - free;
-                if used > root.size {
-                    notes.push(format!(
-                        "Le disque utilise {} : {} ne sont pas vus par l'analyse (fichiers système, autres comptes, dossiers inaccessibles…)",
+        let whole_drive = scan.path.to_string_lossy().trim_end_matches('\\').len() == 2;
+        if let Some((_, free, total)) = self.drives.iter().find(|d| d.0.eq_ignore_ascii_case(&scanned_drive)).cloned() {
+            let used = total.saturating_sub(free).max(1);
+            // Pendant l'analyse, le compteur avance ; après, c'est la taille de l'arbre.
+            let seen = if running { bytes } else { root.size };
+            let frac = (seen as f64 / used as f64).clamp(0.0, 1.0) as f32;
+            let what = if whole_drive {
+                format!("Disque {scanned_drive} analysé")
+            } else {
+                format!("Ce dossier représente, sur {scanned_drive},")
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(ui.available_width().min(700.0))
+                    .fill(if whole_drive { Color32::from_rgb(70, 130, 200) } else { ORANGE })
+                    .text(format!(
+                        "{what} {:.1} % : {} sur {} utilisés  ·  disque de {}, {} libres",
+                        frac * 100.0,
+                        ops::human(seen),
                         ops::human(used),
-                        ops::human(used - root.size)
-                    ));
-                }
+                        ops::human(total),
+                        ops::human(free)
+                    )),
+            );
+            if whole_drive && !running && used > root.size + (1 << 30) {
+                notes.push(format!(
+                    "{} utilisés ne sont pas vus par l'analyse (fichiers système comme pagefile/hiberfil, autres comptes, dossiers inaccessibles…)",
+                    ops::human(used - root.size)
+                ));
             }
         }
         for n in notes {
