@@ -5,7 +5,9 @@ mod history;
 mod jobs;
 mod ops;
 mod procs;
+mod tree;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -70,21 +72,6 @@ enum Tab {
     Log,
 }
 
-struct ScanItem {
-    path: PathBuf,
-    bytes: u64,
-    link: Option<PathBuf>,
-}
-
-#[derive(Default)]
-struct ScanState {
-    generation: u64,
-    running: bool,
-    items: Vec<ScanItem>,
-    total: usize,
-    done: usize,
-}
-
 enum Confirm {
     Move,
     Restore { id: u64, from_backup: bool, names: Vec<String> },
@@ -95,8 +82,15 @@ enum Confirm {
 struct App {
     tab: Tab,
     worker: Worker,
-    scan: Arc<Mutex<ScanState>>,
+    scan: Option<Arc<tree::Scan>>,
     scan_path: String,
+    /// Chemins dépliés dans l'arbre (minuscules).
+    tree_open: HashSet<String>,
+    /// Dossier affiché comme racine de l'arbre, relatif à la racine analysée.
+    tree_view: Vec<String>,
+    tree_sel: Option<String>,
+    drives: Vec<(String, u64, u64)>,
+    drives_at: Instant,
     // Déplacer
     src: String,
     last_src: String,
@@ -140,8 +134,13 @@ impl App {
         let mut app = Self {
             tab: Tab::Scan,
             worker,
-            scan: Arc::default(),
+            scan: None,
             scan_path: profile,
+            tree_open: HashSet::new(),
+            tree_view: Vec::new(),
+            tree_sel: None,
+            drives: Vec::new(),
+            drives_at: Instant::now() - Duration::from_secs(60),
             src: String::new(),
             last_src: String::new(),
             dest_root: s.dest_root,
@@ -214,49 +213,14 @@ impl App {
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
+        if let Some(old) = &self.scan {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
         let root = PathBuf::from(self.scan_path.trim());
-        let generation = {
-            let mut s = self.scan.lock().unwrap();
-            s.generation += 1;
-            s.running = true;
-            s.items.clear();
-            s.total = 0;
-            s.done = 0;
-            s.generation
-        };
-        let st = self.scan.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let dirs: Vec<PathBuf> = std::fs::read_dir(&root)
-                .map(|rd| {
-                    rd.flatten()
-                        .filter(|e| e.file_type().map(|t| t.is_dir() || t.is_symlink()).unwrap_or(false))
-                        .map(|e| e.path())
-                        .collect()
-                })
-                .unwrap_or_default();
-            st.lock().unwrap().total = dirs.len();
-            for d in dirs {
-                if st.lock().unwrap().generation != generation {
-                    return;
-                }
-                let link = ops::link_target(&d);
-                let bytes = if link.is_some() { 0 } else { ops::stats(&d).bytes };
-                let mut s = st.lock().unwrap();
-                if s.generation != generation {
-                    return;
-                }
-                s.items.push(ScanItem { path: d, bytes, link });
-                s.done += 1;
-                drop(s);
-                ctx.request_repaint();
-            }
-            let mut s = st.lock().unwrap();
-            if s.generation == generation {
-                s.running = false;
-            }
-            ctx.request_repaint();
-        });
+        self.tree_open.clear();
+        self.tree_view.clear();
+        self.tree_sel = None;
+        self.scan = Some(tree::Scan::start(root, ctx.clone()));
     }
 
     fn set_source(&mut self, p: &Path) {
@@ -393,9 +357,14 @@ impl App {
 
     fn tab_scan(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if self.drives_at.elapsed() > Duration::from_secs(5) {
+            self.drives_at = Instant::now();
+            self.drives = ops::drives();
+        }
+        let running = self.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed));
         ui.horizontal(|ui| {
             ui.label("Dossier :");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.scan_path).desired_width(ui.available_width() - 260.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.scan_path).desired_width(ui.available_width() - 330.0));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("📁").on_hover_text("Choisir un dossier").clicked() {
                 if let Some(p) = rfd::FileDialog::new().set_directory(&self.scan_path).pick_folder() {
@@ -404,17 +373,36 @@ impl App {
                 }
             }
             if ui.button("⬆ Parent").clicked() {
-                if let Some(p) = Path::new(&self.scan_path).parent() {
+                if let Some(p) = Path::new(self.scan_path.trim()).parent() {
                     self.scan_path = p.display().to_string();
                     self.start_scan(&ctx);
                 }
             }
-            if ui.button("🔍 Analyser").clicked() || enter {
+            if running {
+                if ui.button("⏹ Arrêter").clicked() {
+                    if let Some(s) = &self.scan {
+                        s.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            } else if ui.button("🔍 Analyser").clicked() || enter {
                 self.start_scan(&ctx);
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (d, free, total) in self.drives.clone() {
+                let used = 1.0 - free as f32 / total as f32;
+                let c = if free < 5 << 30 { RED } else { Color32::WHITE };
+                let b = egui::Button::new(RichText::new(format!("💽 {d}  {} libres / {}", ops::human(free), ops::human(total))).color(c));
+                if ui.add(b).on_hover_text(format!("Disque {d} rempli à {:.0} %", used * 100.0)).clicked() {
+                    self.scan_path = format!("{d}\\");
+                    self.start_scan(&ctx);
+                }
+            }
+            ui.separator();
             for (label, path) in quick_paths() {
+                if label.ends_with(":\\") {
+                    continue;
+                }
                 if ui.small_button(label).clicked() {
                     self.scan_path = path;
                     self.start_scan(&ctx);
@@ -423,63 +411,243 @@ impl App {
         });
         ui.separator();
 
-        let (running, done, total) = {
-            let s = self.scan.lock().unwrap();
-            (s.running, s.done, s.total)
+        let Some(scan) = self.scan.clone() else {
+            ui.add_space(20.0);
+            ui.label(RichText::new("Choisis un disque ou un dossier : LinkMover le parcourt en entier une fois, puis tu déplies l'arbre pour voir ce qui prend de la place.").color(GREY));
+            return;
         };
-        if running {
-            ui.horizontal(|ui| {
+
+        // ---- résumé
+        let root = scan.root.lock().unwrap();
+        let files = scan.files.load(Ordering::Relaxed);
+        let bytes = scan.bytes.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            if running {
                 ui.spinner();
-                ui.label(format!("Analyse… {done} / {total} dossiers"));
-            });
-        }
-        let mut rows: Vec<(PathBuf, u64, Option<PathBuf>)> = self
-            .scan
-            .lock()
-            .unwrap()
-            .items
-            .iter()
-            .map(|i| (i.path.clone(), i.bytes, i.link.clone()))
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1));
-        let sum: u64 = rows.iter().map(|r| r.1).sum();
-        if !rows.is_empty() {
-            ui.label(RichText::new(format!("Total des sous-dossiers : {}", ops::human(sum))).color(GREY));
-        }
-        let mut open: Option<PathBuf> = None;
-        let mut take: Option<PathBuf> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("scan").striped(true).num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
-                for (path, bytes, link) in &rows {
-                    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    if let Some(t) = link {
-                        ui.colored_label(GREEN, "🔗 lien");
-                        ui.label(format!("{name}  →  {}", t.display()));
-                        ui.label("");
-                    } else {
-                        let c = if *bytes > 5 << 30 { ORANGE } else if *bytes > 1 << 30 { Color32::WHITE } else { GREY };
-                        ui.colored_label(c, RichText::new(ops::human(*bytes)).monospace());
-                        ui.label(&name);
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Ouvrir").on_hover_text("Analyser l'intérieur").clicked() {
-                                open = Some(path.clone());
-                            }
-                            let ok = ops::forbidden(path).is_none();
-                            if ui.add_enabled(ok, egui::Button::new("Déplacer →").small()).clicked() {
-                                take = Some(path.clone());
-                            }
-                        });
-                    }
-                    ui.end_row();
-                }
-            });
+                let left = scan.pending.load(Ordering::Relaxed);
+                ui.label(format!(
+                    "Analyse… {} dans {} fichiers ({:.0} s). {left} dossier(s) principal(aux) encore en cours : ils apparaissent quand ils sont finis.",
+                    ops::human(bytes),
+                    fmt_n(files),
+                    scan.elapsed_secs()
+                ));
+            } else {
+                let stopped = if scan.cancel.load(Ordering::Relaxed) { " (arrêtée, résultat partiel)" } else { "" };
+                ui.strong(ops::human(root.size));
+                ui.label(format!(
+                    "dans {} fichiers et {} dossiers, analysé en {:.1} s{stopped}",
+                    fmt_n(root.files),
+                    fmt_n(root.dirs),
+                    scan.elapsed_secs()
+                ));
+            }
         });
-        if let Some(p) = open {
-            self.scan_path = p.display().to_string();
-            self.start_scan(&ctx);
+        let mut notes = Vec::new();
+        if root.denied_below > 0 {
+            notes.push(format!(
+                "⚠ {} dossier(s) inaccessible(s), non comptés{}",
+                fmt_n(root.denied_below),
+                if self.is_admin { "" } else { " : relance en admin pour les inclure" }
+            ));
+        }
+        if root.cloud_bytes > 0 {
+            notes.push(format!("☁ {} de fichiers en ligne seulement (OneDrive…), pas sur le disque, non comptés", ops::human(root.cloud_bytes)));
+        }
+        let scanned_drive = ops::drive_of(&scan.path);
+        if !running && scan.path.to_string_lossy().trim_end_matches('\\').len() == 2 {
+            if let Some((_, free, total)) = self.drives.iter().find(|d| d.0.eq_ignore_ascii_case(&scanned_drive)) {
+                let used = total - free;
+                if used > root.size {
+                    notes.push(format!(
+                        "Le disque utilise {} : {} ne sont pas vus par l'analyse (fichiers système, autres comptes, dossiers inaccessibles…)",
+                        ops::human(used),
+                        ops::human(used - root.size)
+                    ));
+                }
+            }
+        }
+        for n in notes {
+            ui.label(RichText::new(n).small().color(ORANGE));
+        }
+
+        // ---- fil d'Ariane (racine affichée)
+        let view_node = root.find(&self.tree_view).unwrap_or(&root);
+        let mut view_path = scan.path.display().to_string();
+        for p in &self.tree_view {
+            view_path = format!("{}\\{p}", view_path.trim_end_matches('\\'));
+        }
+        let mut go_up: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.link(scan.path.display().to_string()).clicked() {
+                go_up = Some(0);
+            }
+            for (i, p) in self.tree_view.iter().enumerate() {
+                ui.label("›");
+                if ui.link(p).clicked() {
+                    go_up = Some(i + 1);
+                }
+            }
+            ui.label(RichText::new(format!("— {}", ops::human(view_node.size))).color(GREY));
+        });
+
+        // ---- lignes
+        let mut rows = Vec::new();
+        tree::rows(view_node, &view_path, &self.tree_open, &mut rows);
+        drop(root);
+
+        const ROW_H: f32 = 22.0;
+        const C_SIZE: f32 = 90.0;
+        const C_BAR: f32 = 130.0;
+        const C_PCT: f32 = 52.0;
+        const C_FILES: f32 = 90.0;
+        const C_DATE: f32 = 92.0;
+        let fixed = C_SIZE + C_BAR + C_PCT + C_FILES + C_DATE + 30.0;
+        let font = egui::FontId::proportional(14.0);
+        let small = egui::FontId::proportional(12.5);
+
+        // En-tête des colonnes
+        {
+            let w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 20.0), egui::Sense::hover());
+            let p = ui.painter();
+            let name_w = (w - fixed).max(160.0);
+            let mut x = rect.left() + name_w;
+            let y = rect.center().y;
+            p.text(egui::pos2(rect.left() + 6.0, y), egui::Align2::LEFT_CENTER, "Nom", small.clone(), GREY);
+            x += C_SIZE;
+            p.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, "Taille", small.clone(), GREY);
+            x += 10.0;
+            p.text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, "% du dossier parent", small.clone(), GREY);
+            x += C_BAR + C_PCT + C_FILES;
+            p.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, "Fichiers", small.clone(), GREY);
+            x += C_DATE + 10.0;
+            p.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, "Modifié", small.clone(), GREY);
+        }
+        ui.separator();
+
+        let mut toggle: Option<String> = None;
+        let mut select: Option<String> = None;
+        let mut focus: Option<String> = None;
+        let mut take: Option<PathBuf> = None;
+        let mut explore: Option<PathBuf> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click());
+                let selected = self.tree_sel.as_deref() == Some(row.path.as_str());
+                let p = ui.painter();
+                if selected {
+                    p.rect_filled(rect, 3.0, Color32::from_rgb(40, 70, 110));
+                } else if resp.hovered() {
+                    p.rect_filled(rect, 3.0, Color32::from_white_alpha(12));
+                }
+                let name_w = (w - fixed).max(160.0);
+                let y = rect.center().y;
+                let x0 = rect.left() + 6.0 + row.depth as f32 * 18.0;
+                let (arrow, icon, color) = match &row.kind {
+                    tree::Kind::Dir { has_kids, open } => (
+                        if !has_kids { "" } else if *open { "▼" } else { "▶" },
+                        if row.denied { "🔒" } else { "📁" },
+                        if row.denied { GREY } else { Color32::WHITE },
+                    ),
+                    tree::Kind::Link(_) => ("", "🔗", GREEN),
+                    tree::Kind::File => ("", "📄", Color32::from_rgb(200, 200, 200)),
+                    tree::Kind::Others => ("", "…", GREY),
+                };
+                p.text(egui::pos2(x0, y), egui::Align2::LEFT_CENTER, arrow, small.clone(), GREY);
+                let label = match &row.kind {
+                    tree::Kind::Link(t) => format!("{icon} {}  →  {}", row.name, t.display()),
+                    _ => format!("{icon} {}", row.name),
+                };
+                let name_rect = egui::Rect::from_min_max(egui::pos2(x0 + 16.0, rect.top()), egui::pos2(rect.left() + name_w - 8.0, rect.bottom()));
+                p.with_clip_rect(name_rect).text(egui::pos2(x0 + 16.0, y), egui::Align2::LEFT_CENTER, label, font.clone(), color);
+
+                if !matches!(row.kind, tree::Kind::Link(_)) {
+                    let mut x = rect.left() + name_w + C_SIZE;
+                    let sc = if row.size >= 10 << 30 { RED } else if row.size >= 1 << 30 { ORANGE } else { Color32::WHITE };
+                    p.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, ops::human(row.size), font.clone(), sc);
+                    x += 10.0;
+                    let frac = (row.size as f64 / row.parent_size as f64).clamp(0.0, 1.0) as f32;
+                    let bar = egui::Rect::from_min_size(egui::pos2(x, y - 6.0), egui::vec2(C_BAR, 12.0));
+                    p.rect_filled(bar, 2.0, Color32::from_gray(45));
+                    let bc = if frac >= 0.5 { Color32::from_rgb(220, 90, 70) } else if frac >= 0.2 { ORANGE } else { Color32::from_rgb(90, 140, 220) };
+                    p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(C_BAR * frac, 12.0)), 2.0, bc);
+                    x += C_BAR + C_PCT;
+                    p.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, format!("{:.1} %", frac * 100.0), small.clone(), GREY);
+                    x += C_FILES;
+                    if matches!(row.kind, tree::Kind::Dir { .. } | tree::Kind::Others) {
+                        p.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, fmt_n(row.files), small.clone(), GREY);
+                    }
+                    x += C_DATE + 10.0;
+                    p.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, tree::date(row.modified), small.clone(), GREY);
+                }
+
+                let is_dir = matches!(row.kind, tree::Kind::Dir { .. });
+                if resp.clicked() {
+                    select = Some(row.path.clone());
+                    let on_arrow = resp.interact_pointer_pos().is_some_and(|pos| pos.x < x0 + 16.0);
+                    if is_dir && on_arrow {
+                        toggle = Some(row.path.clone());
+                    }
+                }
+                if resp.double_clicked() && is_dir {
+                    toggle = Some(row.path.clone());
+                }
+                let path = PathBuf::from(&row.path);
+                resp.context_menu(|ui| {
+                    if is_dir {
+                        if ui.button("🔍 N'afficher que ce dossier").clicked() {
+                            focus = Some(row.path.clone());
+                            ui.close();
+                        }
+                        let movable = !row.denied && ops::forbidden(&path).is_none();
+                        if ui.add_enabled(movable, egui::Button::new("📦 Déplacer ce dossier vers un autre disque…")).clicked() {
+                            take = Some(path.clone());
+                            ui.close();
+                        }
+                    }
+                    if !matches!(row.kind, tree::Kind::Others) && ui.button("📂 Ouvrir dans l'Explorateur").clicked() {
+                        explore = Some(path.clone());
+                        ui.close();
+                    }
+                    if ui.button("📋 Copier le chemin").clicked() {
+                        ui.ctx().copy_text(row.path.trim_end_matches('\\').to_string());
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+        if let Some(sel) = &self.tree_sel {
+            ui.label(RichText::new(format!("{sel}   —   double-clic : déplier · clic droit : déplacer, ouvrir, n'afficher que ce dossier")).small().color(GREY));
+        }
+
+        if let Some(i) = go_up {
+            self.tree_view.truncate(i);
+        }
+        if let Some(p) = toggle {
+            let k = p.to_lowercase();
+            if !self.tree_open.remove(&k) {
+                self.tree_open.insert(k);
+            }
+        }
+        if let Some(p) = select {
+            self.tree_sel = Some(p);
+        }
+        if let Some(p) = focus {
+            let base = scan.path.display().to_string();
+            if let Some(rel) = p.strip_prefix(base.trim_end_matches('\\')) {
+                self.tree_view = rel.split('\\').filter(|s| !s.is_empty()).map(String::from).collect();
+            }
+        }
+        if let Some(p) = explore {
+            open_in_explorer(&p);
         }
         if let Some(p) = take {
             self.set_source(&p);
+        }
+        if running {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
@@ -920,6 +1088,19 @@ fn suggested_name(p: &Path) -> String {
         leaf
     };
     base.trim_start_matches('.').to_string()
+}
+
+/// 1234567 -> "1 234 567"
+fn fmt_n(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{202f}');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn quick_paths() -> Vec<(&'static str, String)> {

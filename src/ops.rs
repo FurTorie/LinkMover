@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::SYSTEMTIME;
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 pub const REPARSE: u32 = 0x400;
@@ -301,6 +301,25 @@ pub fn free_space(p: &Path) -> Option<u64> {
         GetDiskFreeSpaceExW(root.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
     };
     (ok != 0).then_some(free)
+}
+
+/// Disques présents : ("C:", libre, total).
+pub fn drives() -> Vec<(String, u64, u64)> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u8 {
+        if mask >> i & 1 == 0 {
+            continue;
+        }
+        let d = format!("{}:", (b'A' + i) as char);
+        let root = wide(&format!("{d}\\"));
+        let (mut free, mut total) = (0u64, 0u64);
+        let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+        if ok != 0 && total > 0 {
+            out.push((d, free, total));
+        }
+    }
+    out
 }
 
 pub fn drive_of(p: &Path) -> String {
