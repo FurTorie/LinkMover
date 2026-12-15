@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::Duration;
@@ -123,6 +124,7 @@ fn start_service(w: &Worker, name: &str) {
 fn copy_verified(w: &Worker, from: &Path, to: &Path, what: &str, strict: bool, retry: impl Fn()) -> Result<ops::Stats, String> {
     let s = ops::stats(from);
     w.prog.reset(s.bytes);
+    w.prog.skip_locked.store(!strict, Ordering::Relaxed);
     w.log(Level::Info, format!("{what} : {} fichiers, {}", s.files, ops::human(s.bytes)));
     ops::copy_tree(from, to, true, &w.prog)?;
     let mut d = ops::stats(to);
@@ -134,6 +136,13 @@ fn copy_verified(w: &Worker, from: &Path, to: &Path, what: &str, strict: bool, r
         ops::copy_tree(from, to, true, &w.prog)?;
         d = ops::stats(to);
         s2 = ops::stats(from);
+    }
+    let skipped = w.prog.skipped.lock().unwrap().len();
+    if skipped > 0 {
+        w.log(
+            Level::Warn,
+            format!("{what} : {skipped} fichier(s) ouverts en exclusivité par un programme, sautés pour l'instant"),
+        );
     }
     if s2 != d && !strict {
         w.log(
@@ -371,7 +380,24 @@ fn move_inner(w: &Worker, o: &MoveOpts) -> Result<String, String> {
     // Le renommage a réussi : plus aucun programme n'a le dossier ouvert, il est figé.
     // On recopie les derniers changements, puis la vérification doit être exacte.
     w.step("Synchro finale");
-    let final_sync = copy_verified(w, &old, dst, "Synchro finale", true, || {});
+    let mut final_sync = copy_verified(w, &old, dst, "Synchro finale", true, || {});
+    if let Err(e) = &final_sync {
+        // Un programme garde encore des fichiers ouverts (le renommage l'autorise s'il les a
+        // ouverts en partage « suppression », comme le pilote NVIDIA avec son cache).
+        let (ok, keep) = procs::lockers(&old);
+        if o.force && !ok.is_empty() {
+            w.log(Level::Warn, format!("Forcer : fermeture de {}", names_of(&ok)));
+            for p in &ok {
+                procs::kill(p.pid);
+            }
+            sleep(Duration::from_millis(1500));
+            final_sync = copy_verified(w, &old, dst, "Synchro finale", true, || {});
+        } else if !ok.is_empty() || !keep.is_empty() {
+            let who = names_of(&[ok, keep].concat());
+            let hint = if o.force { "" } else { " Coche « Forcer » pour les fermer automatiquement." };
+            final_sync = Err(format!("{e} Programmes qui gardent des fichiers ouverts : {who}.{hint}"));
+        }
+    }
     let d = match final_sync {
         Ok(d) => d,
         Err(e) => return Err(format!("{e} {} Relance pour reprendre.", put_back(w, src, &old))),
@@ -585,6 +611,15 @@ mod tests {
         fs::set_permissions(&ro, p).unwrap();
     }
 
+/// PowerShell 7, pour garder un fichier ouvert depuis un autre programme. Installé par le
+    /// Microsoft Store, il n'est pas dans Program Files : on prend celui du PATH.
+    fn pwsh() -> PathBuf {
+        let out = std::process::Command::new("where").arg("pwsh").output().expect("where");
+        let first = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or_default().trim().to_string();
+        assert!(!first.is_empty(), "PowerShell 7 (pwsh) est nécessaire pour ce test");
+        PathBuf::from(first)
+    }
+
     fn print_log(w: &Worker) {
         for (_, l) in &w.shared.lock().unwrap().log {
             println!("{l}");
@@ -757,20 +792,64 @@ mod tests {
         let _ = ops::remove_any(&base);
     }
 
+    /// Comme le pilote NVIDIA avec son cache : un fichier ouvert en exclusivité, illisible.
+    /// La copie le saute au lieu de s'arrêter ; « Forcer » ferme le programme, puis la synchro
+    /// finale le copie.
+    #[test]
+    fn exclusive_file_is_copied_after_force() {
+        let pwsh = pwsh();
+        let base = std::env::temp_dir().join(format!("lm-excl-{}", std::process::id()));
+        let _ = ops::remove_any(&base);
+        unsafe { std::env::set_var("LINKMOVER_HOME", base.join("home")) };
+        let src = base.join("C").join("DXCache");
+        make_tree(&src);
+        let f = src.join("sub").join("b.bin");
+        let mut child = std::process::Command::new(&pwsh)
+            .args(["-NoProfile", "-Command", &format!("$h=[IO.File]::Open('{}','Open','ReadWrite','Delete'); Start-Sleep 60", f.display())])
+            .spawn()
+            .unwrap();
+        let mut seen = false;
+        for _ in 0..40 {
+            sleep(Duration::from_millis(250));
+            if fs::File::open(&f).is_err() {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "le fichier doit être verrouillé");
+        let dst = base.join("I").join("DXCache");
+        let w = worker();
+        // Sans Forcer : la copie saute le fichier verrouillé au lieu de s'arrêter, puis l'échec
+        // est propre (le fichier ouvert empêche aussi de renommer le dossier) et nomme le programme.
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: false });
+        print_log(&w);
+        let e = r.expect_err("doit échouer sans Forcer");
+        assert!(e.contains("pwsh") && e.contains("Forcer"), "{e}");
+        assert!(w.shared.lock().unwrap().log.iter().any(|(_, l)| l.contains("sautés pour l'instant")));
+        assert!(!ops::is_reparse(&src) && f.exists());
+        // Avec Forcer : réussi.
+        let w = worker();
+        let r = do_move(&w, MoveOpts { source: src.clone(), dest: dst.clone(), backup_root: None, blockers: Blockers::default(), force: true });
+        print_log(&w);
+        let _ = child.kill();
+        let _ = child.wait();
+        r.expect("déplacement forcé");
+        assert!(ops::is_reparse(&src));
+        assert_eq!(fs::metadata(dst.join("sub").join("b.bin")).unwrap().len(), 300_000);
+        let _ = ops::remove_any(&base);
+    }
+
     /// « Forcer » ferme le programme qui garde un fichier ouvert (détecté par Windows).
     #[test]
     fn force_closes_the_locking_program() {
-        let pwsh = r"C:\Program Files\PowerShell\7\pwsh.exe";
-        if !Path::new(pwsh).exists() {
-            return;
-        }
+        let pwsh = pwsh();
         let base = std::env::temp_dir().join(format!("lm-force-{}", std::process::id()));
         let _ = ops::remove_any(&base);
         unsafe { std::env::set_var("LINKMOVER_HOME", base.join("home")) };
         let src = base.join("C").join("Bloque");
         make_tree(&src);
         let f = src.join("a.txt");
-        let mut child = std::process::Command::new(pwsh)
+        let mut child = std::process::Command::new(&pwsh)
             .args(["-NoProfile", "-Command", &format!("$h=[IO.File]::Open('{}','Open','ReadWrite','ReadWrite'); Start-Sleep 60", f.display())])
             .spawn()
             .unwrap();

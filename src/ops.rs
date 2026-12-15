@@ -30,6 +30,10 @@ pub struct Progress {
     pub total: AtomicU64,
     pub cancel: AtomicBool,
     pub current: Mutex<String>,
+    /// Sauter les fichiers qu'un programme garde ouverts en exclusivité, au lieu d'échouer.
+    pub skip_locked: AtomicBool,
+    /// Fichiers sautés pour cette raison.
+    pub skipped: Mutex<Vec<PathBuf>>,
 }
 
 impl Progress {
@@ -37,6 +41,7 @@ impl Progress {
         self.done.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
         *self.current.lock().unwrap() = String::new();
+        self.skipped.lock().unwrap().clear();
     }
 }
 
@@ -196,7 +201,16 @@ pub fn copy_tree(src: &Path, dst: &Path, mirror: bool, prog: &Progress) -> Resul
                     perm.set_readonly(false);
                     let _ = fs::set_permissions(&dp, perm);
                 }
-                fs::copy(&sp, &dp).map_err(|er| format!("Copie de {} : {er}", sp.display()))?;
+                if let Err(er) = fs::copy(&sp, &dp) {
+                    // 32 / 33 : fichier ouvert en exclusivité par un autre programme.
+                    let locked = matches!(er.raw_os_error(), Some(32) | Some(33));
+                    if locked && prog.skip_locked.load(Ordering::Relaxed) {
+                        let _ = fs::remove_file(&dp);
+                        prog.skipped.lock().unwrap().push(sp.clone());
+                        continue;
+                    }
+                    return Err(format!("Copie de {} : {er}", sp.display()));
+                }
             }
             prog.done.fetch_add(m.len(), Ordering::Relaxed);
         }

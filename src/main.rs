@@ -107,6 +107,8 @@ struct App {
     force: bool,
     /// Programmes qui bloquent le dossier, relevés à l'ouverture de la confirmation.
     lockers: String,
+    /// Programmes de Windows qui bloquent le dossier : LinkMover ne les ferme jamais.
+    lockers_system: String,
     procs: Vec<(procs::Proc, bool)>,
     extra: String,
     service: String,
@@ -147,6 +149,7 @@ impl App {
             kill: s.kill,
             force: false,
             lockers: String::new(),
+            lockers_system: String::new(),
             procs: Vec::new(),
             extra: String::new(),
             service: String::new(),
@@ -588,15 +591,15 @@ impl App {
             ui.horizontal(|ui| {
                 let btn = egui::Button::new(RichText::new("🚀 Déplacer et créer la jonction").size(16.0));
                 if ui.add_enabled(problem.is_none(), btn).clicked() {
-                    self.lockers = if self.force {
-                        let (ok, keep) = procs::lockers(&src);
-                        let mut v: Vec<String> = ok.iter().chain(keep.iter()).map(|p| p.name.clone()).collect();
+                    let names = |l: &[procs::Proc]| {
+                        let mut v: Vec<String> = l.iter().map(|p| p.name.clone()).collect();
                         v.sort();
                         v.dedup();
                         v.join(", ")
-                    } else {
-                        String::new()
                     };
+                    let (ok, keep) = procs::lockers(&src);
+                    self.lockers = names(&ok);
+                    self.lockers_system = names(&keep);
                     self.confirm = Some(Confirm::Move);
                 }
                 if let Some(p) = &problem {
@@ -771,6 +774,16 @@ impl App {
                 }
                 if !self.service.trim().is_empty() {
                     lines.push((GREY, format!("Service arrêté pendant l'opération : {}", self.service.trim())));
+                }
+                if !self.lockers_system.is_empty() {
+                    lines.push((
+                        RED,
+                        format!(
+                            "⚠ Des programmes de Windows gardent des fichiers de ce dossier ouverts : {}. LinkMover ne les ferme \
+                             jamais, même avec « Forcer » : le déplacement échouera sans doute (l'original ne sera pas touché).",
+                            self.lockers_system
+                        ),
+                    ));
                 }
                 if self.force {
                     lines.push((
