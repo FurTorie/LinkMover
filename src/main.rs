@@ -72,6 +72,35 @@ enum Tab {
     Log,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum HistFilter {
+    Actives,
+    Cassees,
+    Annulees,
+    Toutes,
+}
+
+impl HistFilter {
+    fn keeps(self, st: Status) -> bool {
+        match self {
+            HistFilter::Actives => st == Status::Active,
+            HistFilter::Cassees => st == Status::Broken,
+            HistFilter::Annulees => st == Status::Restored,
+            HistFilter::Toutes => true,
+        }
+    }
+}
+
+/// Fenêtre « Redéplacer » en cours de remplissage.
+struct RelocateDraft {
+    id: u64,
+    dest_root: String,
+    name: String,
+    kill: bool,
+    force: bool,
+    force_shell: bool,
+}
+
 enum Confirm {
     Move,
     Restore { id: u64, from_backup: bool, names: Vec<String> },
@@ -111,6 +140,10 @@ struct App {
     r_kill: bool,
     r_delete_target: bool,
     r_service: String,
+    hist_drive: Option<String>,
+    hist_filter: HistFilter,
+    hist_search: String,
+    relocate: Option<RelocateDraft>,
     confirm: Option<Confirm>,
     is_admin: bool,
     /// Lancé dans le conteneur d'une app MSIX (ex. Claude) : écritures dans AppData virtualisées.
@@ -157,6 +190,10 @@ impl App {
             r_kill: true,
             r_delete_target: false,
             r_service: String::new(),
+            hist_drive: None,
+            hist_filter: HistFilter::Actives,
+            hist_search: String::new(),
+            relocate: None,
             confirm: None,
             is_admin: unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 },
             packaged: ops::is_packaged(),
@@ -295,7 +332,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     RED,
-                    "⚠ LinkMover a été lancé depuis une app « conteneur » (ex. Claude). Windows virtualise alors AppData :                      les jonctions seraient invisibles pour tes autres applis. Les opérations sont bloquées.",
+                    "⚠ LinkMover a été lancé depuis une app « conteneur » (ex. Claude). Windows virtualise alors AppData : les jonctions seraient invisibles pour tes autres applis. Les opérations sont bloquées.",
                 );
                 if ui.button("Relancer hors du conteneur").clicked() && relaunch_outside() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -392,7 +429,7 @@ impl App {
             for (d, free, total) in self.drives.clone() {
                 let used = 1.0 - free as f32 / total as f32;
                 let c = if free < 5 << 30 { RED } else { Color32::WHITE };
-                let b = egui::Button::new(RichText::new(format!("💽 {d}  {} libres / {}", ops::human(free), ops::human(total))).color(c));
+                let b = egui::Button::new(RichText::new(format!("🖴 {d}  {} libres / {}", ops::human(free), ops::human(total))).color(c));
                 if ui.add(b).on_hover_text(format!("Disque {d} rempli à {:.0} %", used * 100.0)).clicked() {
                     self.scan_path = format!("{d}\\");
                     self.start_scan(&ctx);
@@ -833,8 +870,20 @@ impl App {
 
     // -------------------------------------------------------------- Liaisons
 
+    fn refresh_drives(&mut self) {
+        if self.drives_at.elapsed() > Duration::from_secs(5) {
+            self.drives_at = Instant::now();
+            self.drives = ops::drives();
+        }
+    }
+
     fn tab_history(&mut self, ui: &mut egui::Ui) {
+        self.refresh_drives();
         let running = self.running();
+        let entries = self.worker.history.lock().unwrap().clone();
+        let statuses: Vec<Status> = entries.iter().map(|e| e.status()).collect();
+
+        // ---- barre d'outils
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal(|ui| {
                 if ui
@@ -847,83 +896,309 @@ impl App {
                 if ui.button("📂 Fichier d'historique").clicked() {
                     open_in_explorer(&history::file());
                 }
+                ui.separator();
+                ui.label("🔎");
+                ui.add(egui::TextEdit::singleline(&mut self.hist_search).desired_width(200.0).hint_text("chercher un nom, un chemin"));
+                ui.separator();
+                for (f, label) in [
+                    (HistFilter::Actives, "Actives"),
+                    (HistFilter::Cassees, "Cassées"),
+                    (HistFilter::Annulees, "Annulées"),
+                    (HistFilter::Toutes, "Toutes"),
+                ] {
+                    let n = statuses.iter().filter(|s| f.keeps(**s)).count();
+                    ui.selectable_value(&mut self.hist_filter, f, format!("{label} ({n})"));
+                }
             });
+        });
+        egui::CollapsingHeader::new(RichText::new("Options pour « Remettre sur C: »").small()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Pour annuler :");
                 ui.checkbox(&mut self.r_kill, "fermer les applis liées");
                 ui.checkbox(&mut self.r_delete_target, "supprimer la copie sur l'autre disque ensuite");
                 ui.label("service à arrêter :");
                 ui.add(egui::TextEdit::singleline(&mut self.r_service).desired_width(160.0).hint_text("optionnel"));
             });
         });
-        ui.separator();
+        ui.add_space(6.0);
 
-        let entries = self.worker.history.lock().unwrap().clone();
-        if entries.is_empty() {
-            ui.label(RichText::new("Aucune liaison. Clique « Importer les jonctions existantes » pour retrouver celles déjà créées.").color(GREY));
+        // ---- une carte par disque de destination (liaisons actives)
+        let mut per_drive: Vec<(String, usize, u64)> = Vec::new();
+        for (e, st) in entries.iter().zip(&statuses) {
+            if *st != Status::Active {
+                continue;
+            }
+            let d = ops::drive_of(Path::new(&e.target)).to_uppercase();
+            match per_drive.iter_mut().find(|x| x.0 == d) {
+                Some(x) => {
+                    x.1 += 1;
+                    x.2 += e.bytes;
+                }
+                None => per_drive.push((d, 1, e.bytes)),
+            }
         }
-        let mut action: Option<Confirm> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for e in entries.iter().rev() {
-                let st = e.status();
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        match st {
-                            Status::Active => ui.colored_label(GREEN, "● Active"),
-                            Status::Restored => ui.colored_label(GREY, "○ Annulée"),
-                            Status::Broken => ui.colored_label(RED, "⚠ Cassée / absente"),
-                        };
-                        ui.label(RichText::new(&e.date).color(GREY));
-                        ui.label(ops::human(e.bytes));
-                        if let Some(r) = &e.restored {
-                            ui.label(RichText::new(format!("annulée le {r}")).color(GREY));
-                        }
-                    });
-                    ui.label(RichText::new(format!("{}  →  {}", e.source, e.target)).monospace());
-                    if let Some(b) = &e.backup {
-                        ui.label(RichText::new(format!("💾 sauvegarde : {b}")).small().color(GREY));
-                    }
-                    ui.add_enabled_ui(!running && !self.packaged, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("📂 Ouvrir").clicked() {
-                                open_in_explorer(Path::new(&e.target));
-                            }
-                            if st == Status::Active && ui.small_button("↩ Annuler (remettre en place)").clicked() {
-                                action = Some(Confirm::Restore { id: e.id, from_backup: false, names: Vec::new() });
-                            }
-                            if e.backup.is_some() {
-                                if ui.small_button("⏪ Restaurer la sauvegarde").clicked() {
-                                    action = Some(Confirm::Restore { id: e.id, from_backup: true, names: Vec::new() });
-                                }
-                                if ui.small_button("🗑 Supprimer la sauvegarde").clicked() {
-                                    action = Some(Confirm::DeleteBackup(e.id));
-                                }
-                            }
-                            if st != Status::Active && ui.small_button("✖ Retirer de la liste").clicked() {
-                                action = Some(Confirm::Forget(e.id));
-                            }
-                        });
-                    });
-                });
-                ui.add_space(4.0);
+        per_drive.sort_by(|a, b| b.2.cmp(&a.2));
+        let all_n: usize = per_drive.iter().map(|x| x.1).sum();
+        let all_b: u64 = per_drive.iter().map(|x| x.2).sum();
+        if self.hist_drive.as_ref().is_some_and(|d| !per_drive.iter().any(|x| &x.0 == d)) {
+            self.hist_drive = None;
+        }
+        let mut pick: Option<Option<String>> = None;
+        ui.horizontal_wrapped(|ui| {
+            let sel = self.hist_drive.is_none();
+            if drive_card(ui, sel, "🔗 Tous les disques", &format!("{all_n} liaisons · {}", ops::human(all_b)), None, "Place libérée sur les disques d'origine").clicked() {
+                pick = Some(None);
+            }
+            for (d, n, b) in &per_drive {
+                let disk = self.drives.iter().find(|x| x.0.eq_ignore_ascii_case(d)).map(|x| (x.1, x.2));
+                let sub = match disk {
+                    Some((free, total)) => format!("{} libres sur {}", ops::human(free), ops::human(total)),
+                    None => "disque absent".into(),
+                };
+                let bar = disk.map(|(free, total)| (*b, total.saturating_sub(free), total));
+                let sel = self.hist_drive.as_deref() == Some(d.as_str());
+                if drive_card(ui, sel, &format!("🖴 {d}"), &format!("{n} liaison(s) · {}", ops::human(*b)), bar, &sub).clicked() {
+                    pick = Some(Some(d.clone()));
+                }
             }
         });
+        if let Some(p) = pick {
+            self.hist_drive = p;
+        }
+        ui.add_space(4.0);
+        ui.separator();
+
+        // ---- liste
+        let q = self.hist_search.trim().to_lowercase();
+        let mut list: Vec<(&history::Entry, Status)> = entries
+            .iter()
+            .zip(statuses.iter().copied())
+            .filter(|(_, st)| self.hist_filter.keeps(*st))
+            .filter(|(e, _)| {
+                self.hist_drive.as_ref().is_none_or(|d| ops::drive_of(Path::new(&e.target)).eq_ignore_ascii_case(d))
+            })
+            .filter(|(e, _)| q.is_empty() || e.source.to_lowercase().contains(&q) || e.target.to_lowercase().contains(&q))
+            .collect();
+        list.sort_by(|a, b| b.0.bytes.cmp(&a.0.bytes));
+        if entries.is_empty() {
+            ui.label(RichText::new("Aucune liaison. Clique « Importer les jonctions existantes » pour retrouver celles déjà créées.").color(GREY));
+        } else if list.is_empty() {
+            ui.label(RichText::new("Aucune liaison ne correspond.").color(GREY));
+        }
+
+        let mut action: Option<Confirm> = None;
+        let mut relocate: Option<u64> = None;
+        let locked = running || self.packaged;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (e, st) in &list {
+                let leaf = Path::new(&e.source).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| e.source.clone());
+                let parent = Path::new(&e.source).parent().map(|p| p.display().to_string()).unwrap_or_default();
+                egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot, c) = match st {
+                            Status::Active => ("●", GREEN),
+                            Status::Restored => ("○", GREY),
+                            Status::Broken => ("⚠", RED),
+                        };
+                        ui.colored_label(c, dot);
+                        ui.label(RichText::new(&leaf).strong().size(15.0));
+                        ui.label(RichText::new(format!("dans {parent}")).small().color(GREY));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.menu_button("⋯", |ui| {
+                                    if ui.button("📂 Ouvrir l'emplacement d'origine").clicked() {
+                                        open_in_explorer(Path::new(&e.source).parent().unwrap_or(Path::new(&e.source)));
+                                        ui.close();
+                                    }
+                                    if ui.button("📋 Copier les chemins").clicked() {
+                                        ui.ctx().copy_text(format!("{}\n{}", e.source, e.target));
+                                        ui.close();
+                                    }
+                                    if e.backup.is_some() {
+                                        ui.separator();
+                                        if ui.button("⏪ Restaurer la sauvegarde").clicked() {
+                                            action = Some(Confirm::Restore { id: e.id, from_backup: true, names: Vec::new() });
+                                            ui.close();
+                                        }
+                                        if ui.button("🗑 Supprimer la sauvegarde").clicked() {
+                                            action = Some(Confirm::DeleteBackup(e.id));
+                                            ui.close();
+                                        }
+                                    }
+                                    if *st != Status::Active {
+                                        ui.separator();
+                                        if ui.button("✖ Retirer de la liste").clicked() {
+                                            action = Some(Confirm::Forget(e.id));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                if *st == Status::Active {
+                                    if ui.button("↩ Remettre sur C:").on_hover_text("Annule la liaison : recopie le dossier à son emplacement d'origine").clicked() {
+                                        action = Some(Confirm::Restore { id: e.id, from_backup: false, names: Vec::new() });
+                                    }
+                                    if ui.button("↗ Redéplacer…").on_hover_text("Envoie la copie ailleurs (un autre disque) et met la jonction à jour").clicked() {
+                                        relocate = Some(e.id);
+                                    }
+                                }
+                                if ui.button("📂 Ouvrir").clicked() {
+                                    open_in_explorer(Path::new(&e.target));
+                                }
+                            });
+                            let sc = if e.bytes >= 10 << 30 { RED } else if e.bytes >= 1 << 30 { ORANGE } else { Color32::WHITE };
+                            ui.label(RichText::new(ops::human(e.bytes)).strong().color(sc));
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(RichText::new("→").color(GREY));
+                        ui.label(RichText::new(&e.target).monospace().size(12.5));
+                        let mut info = e.date.clone();
+                        if let Some(r) = &e.restored {
+                            info = format!("{info} · annulée le {r}");
+                        }
+                        if e.backup.is_some() {
+                            info = format!("{info} · 💾 sauvegarde");
+                        }
+                        ui.label(RichText::new(info).small().color(GREY));
+                    });
+                });
+                ui.add_space(3.0);
+            }
+        });
+
+        if let Some(id) = relocate {
+            if let Some(e) = entries.iter().find(|x| x.id == id) {
+                let cur = ops::drive_of(Path::new(&e.target));
+                // Par défaut : le même dossier de rangement sur le disque le plus libre, autre que l'actuel et C:.
+                let best = self
+                    .drives
+                    .iter()
+                    .filter(|d| !d.0.eq_ignore_ascii_case(&cur) && !d.0.eq_ignore_ascii_case("C:"))
+                    .max_by_key(|d| d.1)
+                    .map(|d| d.0.clone());
+                let folder = Path::new(&e.target).parent().and_then(|p| p.strip_prefix(format!("{cur}\\")).ok()).map(|p| p.display().to_string());
+                let dest_root = match (best, folder) {
+                    (Some(d), Some(f)) if !f.is_empty() => format!("{d}\\{f}"),
+                    (Some(d), _) => format!("{d}\\C-Offload"),
+                    _ => String::new(),
+                };
+                let name = Path::new(&e.target).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                self.relocate = Some(RelocateDraft { id, dest_root, name, kill: true, force: false, force_shell: false });
+            }
+        }
         if let Some(mut a) = action {
             if let Confirm::Restore { id, names, .. } = &mut a {
                 if self.r_kill {
                     if let Some(e) = entries.iter().find(|x| x.id == *id) {
-                        let mut n: Vec<String> = procs::related(Path::new(&e.source), Some(Path::new(&e.target)), "")
-                            .iter()
-                            .map(|p| procs::stem_of(&p.name))
-                            .collect();
-                        n.sort();
-                        n.dedup();
-                        *names = n;
+                        *names = related_names(e);
                     }
                 }
             }
             self.confirm = Some(a);
+        }
+    }
+
+    fn relocate_window(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.relocate.take() else { return };
+        let Some(e) = self.worker.history.lock().unwrap().iter().find(|x| x.id == d.id).cloned() else { return };
+        self.refresh_drives();
+        let mut keep = true;
+        let mut go = false;
+        egui::Window::new("↗ Redéplacer une liaison")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width(620.0);
+                ui.label(RichText::new(&e.source).strong());
+                ui.label(RichText::new(format!("est actuellement sur {}  ({})", e.target, ops::human(e.bytes))).color(GREY));
+                ui.add_space(8.0);
+                ui.label("Envoyer vers :");
+                ui.horizontal_wrapped(|ui| {
+                    let cur = ops::drive_of(Path::new(&e.target));
+                    for (drv, free, _) in self.drives.clone() {
+                        if drv.eq_ignore_ascii_case(&cur) {
+                            continue;
+                        }
+                        let enough = free > e.bytes + (1 << 30);
+                        let txt = RichText::new(format!("🖴 {drv}  {} libres", ops::human(free))).color(if enough { Color32::WHITE } else { RED });
+                        if ui.button(txt).clicked() {
+                            let tail = Path::new(&d.dest_root).strip_prefix(format!("{}\\", ops::drive_of(Path::new(&d.dest_root)))).map(|p| p.display().to_string()).unwrap_or_default();
+                            d.dest_root = if tail.is_empty() { format!("{drv}\\C-Offload") } else { format!("{drv}\\{tail}") };
+                        }
+                    }
+                });
+                egui::Grid::new("reloc").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label("Dossier de destination");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut d.dest_root).desired_width(420.0));
+                        if ui.button("📁").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                d.dest_root = p.display().to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Nom");
+                    ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(260.0));
+                    ui.end_row();
+                });
+                let new_t = PathBuf::from(d.dest_root.trim()).join(d.name.trim());
+                ui.label(RichText::new(format!("{}  ⇐ jonction ⇐  {}", new_t.display(), e.source)).color(GREY));
+                ui.add_space(6.0);
+                ui.checkbox(&mut d.kill, "⛔ Fermer les applis liées à ce dossier");
+                ui.checkbox(&mut d.force, "💪 Forcer : fermer tout programme qui bloque le dossier");
+                if d.force {
+                    ui.indent("rf", |ui| {
+                        ui.checkbox(&mut d.force_shell, "🪟 Forcer aussi Windows (Explorateur, menu Démarrer…)");
+                    });
+                }
+                let free = ops::free_space(&new_t);
+                let problem = if d.dest_root.trim().is_empty() || d.name.trim().is_empty() {
+                    Some("Choisis un disque ou un dossier de destination.".to_string())
+                } else if ops::drive_of(&new_t).len() != 2 {
+                    Some("La destination doit être un chemin complet (ex. D:\\C-Offload).".into())
+                } else if ops::same_path(&new_t, Path::new(&e.target)) {
+                    Some("C'est l'emplacement actuel.".into())
+                } else if free.is_some_and(|f| f < e.bytes + (512 << 20)) {
+                    Some(format!("Pas assez de place sur {} ({} libres).", ops::drive_of(&new_t), ops::human(free.unwrap_or(0))))
+                } else {
+                    None
+                };
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Étapes : copie vers le nouvel endroit → l'ancienne copie est mise de côté → synchro finale et vérification → \
+                         la jonction pointe vers le nouvel endroit → l'ancienne copie est supprimée. En cas d'échec, tout est remis comme avant.",
+                    )
+                    .small()
+                    .color(GREY),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(problem.is_none(), egui::Button::new(RichText::new("↗ Redéplacer").strong())).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Annuler").clicked() {
+                        keep = false;
+                    }
+                    if let Some(p) = &problem {
+                        ui.colored_label(ORANGE, p);
+                    }
+                });
+            });
+        if go {
+            let names = if d.kill { related_names(&e) } else { Vec::new() };
+            let opts = jobs::RelocateOpts {
+                id: d.id,
+                new_target: PathBuf::from(d.dest_root.trim()).join(d.name.trim()),
+                blockers: Blockers { kill: d.kill, names, service: String::new() },
+                force: Force { on: d.force, shell: d.force && d.force_shell },
+            };
+            self.start("Redéplacement", move |w| jobs::do_relocate(w, opts));
+        } else if keep {
+            self.relocate = Some(d);
         }
     }
 
@@ -1090,6 +1365,7 @@ impl eframe::App for App {
             Tab::Log => self.tab_log(ui),
         });
         self.confirm_window(&ctx);
+        self.relocate_window(&ctx);
     }
 }
 
@@ -1107,6 +1383,43 @@ fn suggested_name(p: &Path) -> String {
         leaf
     };
     base.trim_start_matches('.').to_string()
+}
+
+/// Carte d'un disque dans l'onglet Liaisons. `bar` : (octets des liaisons, octets utilisés, total).
+fn drive_card(ui: &mut egui::Ui, selected: bool, title: &str, line: &str, bar: Option<(u64, u64, u64)>, sub: &str) -> egui::Response {
+    let fill = if selected { Color32::from_rgb(40, 70, 110) } else { ui.visuals().faint_bg_color };
+    let r = egui::Frame::group(ui.style())
+        .fill(fill)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+            ui.set_width(230.0);
+            ui.set_min_height(74.0);
+            ui.label(RichText::new(title).strong().size(16.0));
+            ui.label(line);
+            if let Some((links, used, total)) = bar {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(230.0, 10.0), egui::Sense::hover());
+                let p = ui.painter();
+                let w = |b: u64| rect.width() * (b as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                p.rect_filled(rect, 2.0, Color32::from_gray(40));
+                p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(w(used), rect.height())), 2.0, Color32::from_gray(110));
+                p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(w(links), rect.height())), 2.0, Color32::from_rgb(90, 150, 230));
+            }
+            ui.label(RichText::new(sub).small().color(GREY));
+            });
+        })
+        .response;
+    ui.interact(r.rect, ui.scope_id().with(("carte", title)), egui::Sense::click())
+        .on_hover_text("Bleu : place prise par les liaisons · gris : le reste utilisé · foncé : libre")
+}
+
+/// Process liés à une liaison (pour « fermer les applis liées »).
+fn related_names(e: &history::Entry) -> Vec<String> {
+    let mut n: Vec<String> =
+        procs::related(Path::new(&e.source), Some(Path::new(&e.target)), "").iter().map(|p| procs::stem_of(&p.name)).collect();
+    n.sort();
+    n.dedup();
+    n
 }
 
 /// 1234567 -> "1 234 567"

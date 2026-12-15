@@ -470,6 +470,121 @@ fn move_inner(w: &Worker, o: &MoveOpts) -> Result<String, String> {
     Ok(format!("{} déplacé ({})", src.display(), ops::human(d.bytes)))
 }
 
+// ---------------------------------------------------------------- redéplacer
+
+pub struct RelocateOpts {
+    pub id: u64,
+    /// Nouvel emplacement de la copie (ex. D:\C-Offload\gradle).
+    pub new_target: PathBuf,
+    pub blockers: Blockers,
+    pub force: Force,
+}
+
+/// Déplace la copie d'une liaison active vers un autre emplacement (souvent un autre disque) et
+/// redirige la jonction ; l'emplacement d'origine sur C: ne change pas.
+pub fn do_relocate(w: &Worker, o: RelocateOpts) -> Result<String, String> {
+    let svc_stopped = stop_service(w, &o.blockers.service);
+    let r = relocate_inner(w, &o);
+    if svc_stopped {
+        start_service(w, &o.blockers.service);
+    }
+    if o.force.shell && procs::ensure_explorer() {
+        w.log(Level::Info, "Explorateur relancé");
+    }
+    r
+}
+
+fn relocate_inner(w: &Worker, o: &RelocateOpts) -> Result<String, String> {
+    let e = w.history.lock().unwrap().iter().find(|e| e.id == o.id).cloned().ok_or("Entrée introuvable dans l'historique")?;
+    if e.status() != history::Status::Active {
+        return Err("Seule une liaison active peut être redéplacée".into());
+    }
+    let src = PathBuf::from(&e.source);
+    let old_t = PathBuf::from(&e.target);
+    let new_t = o.new_target.clone();
+    if ops::same_path(&old_t, &new_t) {
+        return Err("La nouvelle destination est l'emplacement actuel".into());
+    }
+    if ops::is_inside(&new_t, &old_t) || ops::is_inside(&old_t, &new_t) {
+        return Err("La nouvelle destination ne peut pas être dans l'emplacement actuel (ni l'inverse)".into());
+    }
+    if ops::is_inside(&new_t, &src) {
+        return Err("La nouvelle destination ne peut pas être dans le dossier lié lui-même".into());
+    }
+    let parked = with_suffix(&old_t, ".__old");
+    if parked.exists() {
+        return Err(format!("{} existe déjà (ancien essai ?). Vérifie-le à la main.", parked.display()));
+    }
+
+    w.step("Analyse");
+    let st = ops::stats(&old_t);
+    w.log(Level::Info, format!("{} : {} fichiers, {}", old_t.display(), st.files, ops::human(st.bytes)));
+    let todo = ops::bytes_to_copy(&old_t, &new_t);
+    if todo < st.bytes {
+        w.log(Level::Info, format!("Copie partielle trouvée dans {} : {} déjà copiés, reprise", new_t.display(), ops::human(st.bytes - todo)));
+    }
+    check_space(&new_t, todo)?;
+
+    let retry = || kill_now(w, &o.blockers, &src, Some(&old_t));
+    retry();
+    w.step(format!("Copie vers {}", new_t.display()));
+    copy_verified(w, &old_t, &new_t, "Copie", false, &retry)?;
+
+    // L'ancienne copie est mise de côté : plus rien ne peut écrire dedans (la jonction pointe
+    // dans le vide quelques secondes).
+    w.step("Bascule : mise de côté de l'ancienne copie");
+    retry();
+    rename_retry(w, &old_t, &parked, o.force, &retry)?;
+    let back = |w: &Worker| match fs::rename(&parked, &old_t) {
+        Ok(()) => "Ancienne copie remise en place, la liaison est inchangée.".to_string(),
+        Err(er) => {
+            w.log(Level::Err, format!("Remise en place impossible : {er}"));
+            format!("ATTENTION : l'ancienne copie est restée dans {} ({er}) : renomme-la en {} à la main.", parked.display(), old_t.display())
+        }
+    };
+
+    w.step("Synchro finale");
+    let d = match copy_verified(w, &parked, &new_t, "Synchro finale", true, || {}) {
+        Ok(d) => d,
+        Err(er) => return Err(format!("{er} {} Relance pour reprendre.", back(w))),
+    };
+
+    w.step("Bascule : jonction vers le nouvel emplacement");
+    if fs::remove_dir(&src).is_err() && ops::is_reparse(&src) {
+        return Err(format!("L'ancienne jonction {} ne peut pas être retirée. {}", src.display(), back(w)));
+    }
+    if let Err(er) = place_junction(w, &src, &new_t, o.force, &retry) {
+        // On remet la jonction d'avant, vers l'ancienne copie.
+        let msg = back(w);
+        let _ = ops::make_junction(&src, &old_t);
+        return Err(format!("{er} {msg}"));
+    }
+    if fs::read_dir(&src).is_err() {
+        let _ = fs::remove_dir(&src);
+        let msg = back(w);
+        let _ = ops::make_junction(&src, &old_t);
+        return Err(format!("La nouvelle jonction ne fonctionne pas. {msg}"));
+    }
+    w.log(Level::Ok, format!("Jonction {} → {}", src.display(), new_t.display()));
+
+    w.step("Suppression de l'ancienne copie");
+    if ops::stats(&parked) != d {
+        w.log(Level::Warn, format!("{} a encore changé après la synchro : gardé par prudence, supprime-le à la main", parked.display()));
+    } else if !ops::remove_any(&parked) {
+        w.log(Level::Warn, format!("{} n'a pas pu être supprimé entièrement, supprime-le à la main", parked.display()));
+    }
+
+    {
+        let mut h = w.history.lock().unwrap();
+        if let Some(x) = h.iter_mut().find(|x| x.id == o.id) {
+            x.target = new_t.display().to_string();
+            x.bytes = d.bytes;
+        }
+        history::save(&h);
+    }
+    Ok(format!("{} est maintenant sur {} ({})", src.display(), new_t.display(), ops::human(d.bytes)))
+}
+
 // ---------------------------------------------------------------- annuler / restaurer
 
 pub fn do_restore(w: &Worker, o: RestoreOpts) -> Result<String, String> {
@@ -818,6 +933,38 @@ mod tests {
             .filter(|n| n != "Cache")
             .collect();
         assert!(left.is_empty(), "restes : {left:?}");
+        let _ = ops::remove_any(&base);
+    }
+
+    /// Redéplacer : la copie passe de I: à un autre endroit, la jonction suit, l'historique aussi.
+    #[test]
+    fn relocate_moves_target_and_retargets_junction() {
+        let base = std::env::temp_dir().join(format!("lm-reloc-{}", std::process::id()));
+        let _ = ops::remove_any(&base);
+        unsafe { std::env::set_var("LINKMOVER_HOME", base.join("home")) };
+        let src = base.join("C").join("Jeu");
+        make_tree(&src);
+        let before = ops::stats(&src);
+        let w = worker();
+        do_move(&w, MoveOpts { source: src.clone(), dest: base.join("I").join("Jeu"), backup_root: None, blockers: Blockers::default(), force: Force::OFF })
+            .expect("déplacement");
+        let id = w.history.lock().unwrap()[0].id;
+        let new_t = base.join("D").join("Rangement").join("Jeu");
+        let r = do_relocate(&w, RelocateOpts { id, new_target: new_t.clone(), blockers: Blockers::default(), force: Force::OFF });
+        print_log(&w);
+        r.expect("redéplacement");
+        assert_eq!(ops::link_target(&src).unwrap(), new_t, "la jonction suit");
+        assert_eq!(ops::stats(&src), before, "rien de perdu");
+        assert!(!base.join("I").join("Jeu").exists() && !base.join("I").join("Jeu.__old").exists(), "ancienne copie supprimée");
+        let e = w.history.lock().unwrap()[0].clone();
+        assert_eq!(PathBuf::from(&e.target), new_t);
+        assert_eq!(e.status(), history::Status::Active);
+        // Refus : même endroit, ou dans l'emplacement actuel.
+        assert!(do_relocate(&w, RelocateOpts { id, new_target: new_t.clone(), blockers: Blockers::default(), force: Force::OFF }).is_err());
+        assert!(do_relocate(&w, RelocateOpts { id, new_target: new_t.join("x"), blockers: Blockers::default(), force: Force::OFF }).is_err());
+        // Et l'annulation remet bien sur C: depuis le nouvel endroit.
+        do_restore(&w, RestoreOpts { id, from_backup: false, delete_target: true, blockers: Blockers::default() }).expect("annulation");
+        assert!(!ops::is_reparse(&src) && ops::stats(&src) == before);
         let _ = ops::remove_any(&base);
     }
 
