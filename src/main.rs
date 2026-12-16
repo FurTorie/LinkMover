@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! LinkMover — déplace des dossiers vers un autre disque et laisse une jonction à leur place.
 
+mod delete;
 mod history;
 mod jobs;
 mod ops;
@@ -26,6 +27,11 @@ const ORANGE: Color32 = Color32::from_rgb(230, 170, 70);
 const GREY: Color32 = Color32::from_rgb(150, 150, 150);
 
 fn main() -> eframe::Result {
+    // Copie relancée en admin (UAC) juste pour supprimer un fichier protégé.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(delete::ELEVATED_ARG) {
+        std::process::exit(delete::elevated_main(&args[1..]));
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LinkMover")
@@ -106,6 +112,9 @@ enum Confirm {
     Restore { id: u64, from_backup: bool, names: Vec<String> },
     DeleteBackup(u64),
     Forget(u64),
+    /// `files` : nombre de fichiers dedans si c'est un dossier.
+    /// `link` : jonction ou lien, seul le lien est retiré.
+    Delete { path: String, size: u64, files: Option<u64>, link: bool },
 }
 
 struct App {
@@ -145,6 +154,8 @@ struct App {
     hist_search: String,
     relocate: Option<RelocateDraft>,
     confirm: Option<Confirm>,
+    /// Suppression d'un fichier : définitive plutôt que vers la corbeille.
+    del_permanent: bool,
     is_admin: bool,
     /// Lancé dans le conteneur d'une app MSIX (ex. Claude) : écritures dans AppData virtualisées.
     packaged: bool,
@@ -195,6 +206,7 @@ impl App {
             hist_search: String::new(),
             relocate: None,
             confirm: None,
+            del_permanent: false,
             is_admin: unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 },
             packaged: ops::is_packaged(),
             free: Vec::new(),
@@ -586,6 +598,8 @@ impl App {
         let mut focus: Option<String> = None;
         let mut take: Option<PathBuf> = None;
         let mut explore: Option<PathBuf> = None;
+        let mut delete: Option<(String, u64, Option<u64>, bool)> = None;
+        let busy = self.running();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for row in &rows[range] {
                 let w = ui.available_width();
@@ -670,12 +684,26 @@ impl App {
                         ui.ctx().copy_text(row.path.trim_end_matches('\\').to_string());
                         ui.close();
                     }
+                    let label = match row.kind {
+                        tree::Kind::File => Some("🗑 Supprimer ce fichier…"),
+                        tree::Kind::Dir { .. } => Some("🗑 Supprimer ce dossier…"),
+                        tree::Kind::Link(_) => Some("🗑 Supprimer ce lien (le contenu pointé reste)…"),
+                        tree::Kind::Others => None,
+                    };
+                    if let Some(label) = label {
+                        ui.separator();
+                        if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(RED))).clicked() {
+                            let link = matches!(row.kind, tree::Kind::Link(_));
+                            delete = Some((row.path.clone(), row.size, is_dir.then_some(row.files), link));
+                            ui.close();
+                        }
+                    }
                 });
             }
         });
 
         if let Some(sel) = &self.tree_sel {
-            ui.label(RichText::new(format!("{sel}   —   double-clic : déplier · clic droit : déplacer, ouvrir, n'afficher que ce dossier")).small().color(GREY));
+            ui.label(RichText::new(format!("{sel}   —   double-clic : déplier · clic droit : déplacer, ouvrir, supprimer, n'afficher que ce dossier")).small().color(GREY));
         }
 
         if let Some(i) = go_up {
@@ -701,6 +729,10 @@ impl App {
         }
         if let Some(p) = take {
             self.set_source(&p);
+        }
+        if let Some((path, size, files, link)) = delete {
+            self.del_permanent = false;
+            self.confirm = Some(Confirm::Delete { path, size, files, link });
         }
         if running {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1302,7 +1334,40 @@ impl App {
                 title = "Retirer de la liste ?";
                 lines.push((GREY, format!("{} → {}\n(aucun fichier n'est touché)", e.source, e.target)));
             }
+            Confirm::Delete { path, size, files, link } => {
+                title = if *link {
+                    "Supprimer ce lien ?"
+                } else if files.is_some() {
+                    "Supprimer ce dossier ?"
+                } else {
+                    "Supprimer ce fichier ?"
+                };
+                if *link {
+                    lines.push((Color32::WHITE, path.clone()));
+                    lines.push((GREY, "Seul le lien est retiré : les fichiers vers lesquels il pointe ne sont pas touchés.".into()));
+                    let low = path.trim_end_matches('\\').to_lowercase();
+                    if entries.iter().any(|e| e.source.trim_end_matches('\\').to_lowercase() == low && e.restored.is_none()) {
+                        lines.push((ORANGE, "C'est une liaison LinkMover : elle sera marquée cassée. Pour la défaire proprement, utilise plutôt l'onglet Liaisons.".into()));
+                    }
+                } else {
+                    lines.push((Color32::WHITE, format!("{path}\n{}", ops::human(*size))));
+                }
+                if let Some(why) = ops::forbidden(Path::new(path)).filter(|_| !*link) {
+                    lines.push((RED, format!("⚠ Attention : {why}. Le supprimer peut empêcher Windows ou des programmes de fonctionner.")));
+                }
+                if let (Some(n), false) = (files, *link) {
+                    lines.push((ORANGE, format!("Le dossier et tout son contenu ({} fichiers) seront supprimés.", fmt_n(*n))));
+                }
+                if delete::is_system(Path::new(path)) {
+                    lines.push((RED, "⚠ Fichier de Windows ou d'un programme installé : le supprimer peut casser ce programme.".into()));
+                }
+                if !self.is_admin {
+                    lines.push((GREY, "🛡 S'il est protégé, LinkMover demandera les droits admin (fenêtre UAC), comme un sudo.".into()));
+                }
+            }
         }
+        let is_delete = matches!(self.confirm, Some(Confirm::Delete { .. }));
+        let is_link = matches!(self.confirm, Some(Confirm::Delete { link: true, .. }));
         let mut decision: Option<bool> = None;
         egui::Window::new(title)
             .collapsible(false)
@@ -1312,6 +1377,12 @@ impl App {
                 for (c, l) in &lines {
                     ui.colored_label(*c, l);
                     ui.add_space(4.0);
+                }
+                if is_delete && !is_link {
+                    ui.checkbox(&mut self.del_permanent, "Supprimer définitivement (sinon : corbeille)");
+                    if self.del_permanent {
+                        ui.colored_label(RED, "Irréversible : rien ne pourra pas être récupéré.");
+                    }
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -1344,6 +1415,25 @@ impl App {
                         let mut h = self.worker.history.lock().unwrap();
                         h.retain(|e| e.id != id);
                         history::save(&h);
+                    }
+                    Confirm::Delete { path, files, link, .. } => {
+                        let (permanent, is_admin, hwnd, scan) = (self.del_permanent, self.is_admin, ui_hwnd(), self.scan.clone());
+                        let title = if link {
+                            "Suppression du lien"
+                        } else if files.is_some() {
+                            "Suppression du dossier"
+                        } else {
+                            "Suppression du fichier"
+                        };
+                        self.start(title, move |w| {
+                            let r = delete::do_delete(w, Path::new(&path), permanent, is_admin, hwnd);
+                            if r.is_ok()
+                                && let Some(s) = scan
+                            {
+                                s.remove(&path);
+                            }
+                            r
+                        });
                     }
                 }
             }
@@ -1489,16 +1579,22 @@ fn relaunch_outside() -> bool {
     std::process::Command::new("explorer.exe").arg(exe).spawn().is_ok()
 }
 
+/// Fenêtre de l'app, à laquelle rattacher une demande UAC (à appeler depuis le thread de l'interface).
+fn ui_hwnd() -> isize {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let h = unsafe {
+        let h = GetActiveWindow();
+        if h.is_null() { GetForegroundWindow() } else { h }
+    };
+    h as isize
+}
+
 /// Relance l'app en admin. La demande UAC est rattachée à notre fenêtre (sinon Windows
 /// l'ouvre en arrière-plan et elle ne fait que clignoter dans la barre des tâches).
 /// L'appel bloque jusqu'à la réponse : il tourne dans un thread pour ne pas figer l'interface.
 fn relaunch_admin(w: Worker) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    let hwnd = unsafe {
-        let h = GetActiveWindow();
-        if h.is_null() { GetForegroundWindow() } else { h }
-    } as isize;
+    let hwnd = ui_hwnd();
     std::thread::spawn(move || {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
