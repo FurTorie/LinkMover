@@ -7,6 +7,7 @@ mod jobs;
 mod ops;
 mod procs;
 mod tree;
+mod update;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -161,6 +162,7 @@ struct App {
     packaged: bool,
     free: Vec<(String, u64)>,
     free_at: Instant,
+    updater: update::Updater,
 }
 
 impl App {
@@ -211,6 +213,7 @@ impl App {
             packaged: ops::is_packaged(),
             free: Vec::new(),
             free_at: Instant::now() - Duration::from_secs(60),
+            updater: update::Updater::new(),
         };
         // Premier lancement : retrouver tout seul les jonctions déjà créées.
         if first_run && !app.packaged {
@@ -324,6 +327,7 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::History, format!("\u{E71B} Liaisons ({n})"));
             ui.selectable_value(&mut self.tab, Tab::Log, "\u{E7BC} Journal");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.update_widget(ui);
                 if self.is_admin {
                     ui.colored_label(GREEN, "\u{EA18} Admin");
                 } else if ui
@@ -352,6 +356,44 @@ impl App {
             });
         }
         ui.add_space(4.0);
+    }
+
+    /// Version, et bouton de mise à jour quand une nouvelle version est publiée.
+    fn update_widget(&mut self, ui: &mut egui::Ui) {
+        let busy = self.running();
+        match self.updater.state() {
+            update::State::Available(rel) => {
+                let b = egui::Button::new(RichText::new(format!("\u{E896} Mettre à jour ({})", rel.version)).color(Color32::WHITE).strong())
+                    .fill(Color32::from_rgb(30, 110, 60));
+                let notes = if rel.notes.trim().is_empty() { String::new() } else { format!("\n\n{}", rel.notes.trim()) };
+                let r = ui
+                    .add_enabled(!busy, b)
+                    .on_hover_text(format!("Version {} disponible (tu as la {}). Télécharge, installe et relance LinkMover.{notes}", rel.version, update::VERSION))
+                    .on_disabled_hover_text("Attends la fin de l'opération en cours.");
+                if r.clicked() {
+                    self.updater.install(rel, ui.ctx());
+                }
+            }
+            update::State::Downloading(v) => {
+                ui.label(RichText::new(format!("Téléchargement de la {v}…")).color(GREY));
+                ui.spinner();
+            }
+            update::State::Installing => {
+                ui.label(RichText::new("Installation de la mise à jour…").color(GREY));
+            }
+            st => {
+                let (txt, tip) = match &st {
+                    update::State::Checking => (format!("v{} · vérification…", update::VERSION), "Recherche d'une mise à jour".to_string()),
+                    update::State::UpToDate => (format!("v{}", update::VERSION), "À jour. Clic : vérifier maintenant".to_string()),
+                    update::State::Failed(e) => (format!("v{} \u{E7BA}", update::VERSION), format!("Vérification impossible : {e}\nClic : réessayer")),
+                    _ => (format!("v{}", update::VERSION), "Clic : vérifier les mises à jour".to_string()),
+                };
+                if ui.add(egui::Label::new(RichText::new(txt).small().color(GREY)).sense(egui::Sense::click())).on_hover_text(tip).clicked() {
+                    self.updater.check(ui.ctx());
+                }
+            }
+        }
+        ui.separator();
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1446,6 +1488,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.updater.tick(&ctx);
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
