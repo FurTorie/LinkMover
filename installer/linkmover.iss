@@ -1,4 +1,4 @@
-; Installeur Windows de LinkMover (Inno Setup 6).
+﻿; Installeur Windows de LinkMover (Inno Setup 6).
 ; Construit par .github/workflows/release.yml :  iscc /DAppVersion=X.Y.Z installer\linkmover.iss
 ; Installation par utilisateur (pas besoin d'être admin), dans %LOCALAPPDATA%\Programs\LinkMover.
 ; Mise à jour : l'app lance cet installeur avec /VERYSILENT ; il ferme l'app, la remplace puis la relance.
