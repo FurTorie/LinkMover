@@ -87,8 +87,9 @@ The executable is `target\release\linkmover.exe`. To build the installer as well
 
 The [Release workflow](.github/workflows/release.yml) builds the app and the installer, then publishes the
 `vX.Y.Z` release with the installer, the portable exe and their `.sha256` files. Installed apps pick it up on
-their own. A push that doesn't change the version publishes nothing; on a pull request, the installer is built
-as a dry run and attached to the workflow run.
+their own. Only a version change triggers a build: other pushes (code, docs, workflow) don't start the workflow at
+all, or stop after a few seconds' check if `Cargo.toml` changed without a new version. To test the installer without
+publishing, run the workflow by hand (**Actions → Release → Run workflow**) on another branch than `main`.
 
 ## Code layout
 
