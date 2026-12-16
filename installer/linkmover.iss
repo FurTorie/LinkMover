@@ -30,6 +30,7 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName=LinkMover
 UninstallDisplayIcon={app}\LinkMover.exe
+SetupIconFile=..\assets\linkmover.ico
 CloseApplications=force
 RestartApplications=no
 VersionInfoVersion={#AppVersion}

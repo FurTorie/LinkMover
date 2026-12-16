@@ -1,4 +1,6 @@
-# LinkMover
+<p align="center"><img src="assets/linkmover.png" width="128" alt="LinkMover"></p>
+
+<h1 align="center">LinkMover</h1>
 
 [English](README.md) · **Français**
 
@@ -9,6 +11,20 @@
 Libère de la place sur `C:` sans rien casser. LinkMover déplace un dossier vers un autre disque et laisse une
 **jonction** à sa place : Windows et tes applis trouvent toujours le dossier à son chemin habituel, alors que son
 contenu est maintenant sur l'autre disque.
+
+Fait pour le `C:` toujours plein : jeux, caches de Windows et des applis (NVIDIA, Docker, Discord…), vidéos,
+téléchargements. LinkMover montre ce qui prend la place, puis l'envoie ailleurs en un clic.
+
+![Analyser : tout le disque en arbre, trié par taille](docs/captures/analyser.png)
+
+## Captures d'écran
+
+| | |
+| --- | --- |
+| ![Clic droit : déplacer, ouvrir, supprimer](docs/captures/clic-droit.png) | ![Déplacer : copie vérifiée, puis jonction](docs/captures/deplacer.png) |
+| Clic droit : déplacer, ouvrir, supprimer | Déplacer : copie vérifiée, puis jonction |
+
+![Liaisons : tous les dossiers déplacés, par disque](docs/captures/liaisons.png)
 
 ## Télécharger
 
@@ -102,5 +118,7 @@ workflow**) sur une autre branche que `main`.
 | `src/delete.rs` | Suppression depuis l'arbre, avec passage en admin si besoin |
 | `src/update.rs` | Vérification et installation des mises à jour |
 | `src/history.rs` | Historique des liaisons |
+| `assets/` | Logo (`make_icon.py` régénère `linkmover.ico` et `linkmover.png`) |
+| `build.rs` | Intègre le logo à l'exe |
 | `installer/linkmover.iss` | Script de l'installeur Inno Setup |
 | `vendor/winit` | winit corrigé (fenêtre qui grossit en boucle entre deux écrans, voir `vendor/winit/LINKMOVER.md`) |
