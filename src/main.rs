@@ -318,16 +318,16 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("LinkMover").strong());
             ui.add_space(12.0);
-            ui.selectable_value(&mut self.tab, Tab::Scan, "🔍 Analyser");
-            ui.selectable_value(&mut self.tab, Tab::Move, "📦 Déplacer");
+            ui.selectable_value(&mut self.tab, Tab::Scan, "\u{E721} Analyser");
+            ui.selectable_value(&mut self.tab, Tab::Move, "\u{E8DE} Déplacer");
             let n = self.worker.history.lock().unwrap().iter().filter(|e| e.status() == Status::Active).count();
-            ui.selectable_value(&mut self.tab, Tab::History, format!("🔗 Liaisons ({n})"));
-            ui.selectable_value(&mut self.tab, Tab::Log, "📜 Journal");
+            ui.selectable_value(&mut self.tab, Tab::History, format!("\u{E71B} Liaisons ({n})"));
+            ui.selectable_value(&mut self.tab, Tab::Log, "\u{E7BC} Journal");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.is_admin {
-                    ui.colored_label(GREEN, "🛡 Admin");
+                    ui.colored_label(GREEN, "\u{EA18} Admin");
                 } else if ui
-                    .button("🛡 Relancer en admin")
+                    .button("\u{EA18} Relancer en admin")
                     .on_hover_text("Nécessaire pour arrêter un service Windows ou toucher à ProgramData")
                     .clicked()
                 {
@@ -415,25 +415,25 @@ impl App {
             ui.label("Dossier :");
             let r = ui.add(egui::TextEdit::singleline(&mut self.scan_path).desired_width(ui.available_width() - 330.0));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("📁").on_hover_text("Choisir un dossier").clicked() {
+            if ui.button("\u{E8B7}").on_hover_text("Choisir un dossier").clicked() {
                 if let Some(p) = rfd::FileDialog::new().set_directory(&self.scan_path).pick_folder() {
                     self.scan_path = p.display().to_string();
                     self.start_scan(&ctx);
                 }
             }
-            if ui.button("⬆ Parent").clicked() {
+            if ui.button("\u{E74A} Parent").clicked() {
                 if let Some(p) = Path::new(self.scan_path.trim()).parent() {
                     self.scan_path = p.display().to_string();
                     self.start_scan(&ctx);
                 }
             }
             if running {
-                if ui.button("⏹ Arrêter").clicked() {
+                if ui.button("\u{E71A} Arrêter").clicked() {
                     if let Some(s) = &self.scan {
                         s.cancel.store(true, Ordering::Relaxed);
                     }
                 }
-            } else if ui.button("🔍 Analyser").clicked() || enter {
+            } else if ui.button("\u{E721} Analyser").clicked() || enter {
                 self.start_scan(&ctx);
             }
         });
@@ -441,7 +441,7 @@ impl App {
             for (d, free, total) in self.drives.clone() {
                 let used = 1.0 - free as f32 / total as f32;
                 let c = if free < 5 << 30 { RED } else { Color32::WHITE };
-                let b = egui::Button::new(RichText::new(format!("🖴 {d}  {} libres / {}", ops::human(free), ops::human(total))).color(c));
+                let b = egui::Button::new(RichText::new(format!("\u{EDA2} {d}  {} libres / {}", ops::human(free), ops::human(total))).color(c));
                 if ui.add(b).on_hover_text(format!("Disque {d} rempli à {:.0} %", used * 100.0)).clicked() {
                     self.scan_path = format!("{d}\\");
                     self.start_scan(&ctx);
@@ -500,7 +500,7 @@ impl App {
             ));
         }
         if root.cloud_bytes > 0 {
-            notes.push(format!("☁ {} de fichiers en ligne seulement (OneDrive…), pas sur le disque, non comptés", ops::human(root.cloud_bytes)));
+            notes.push(format!("\u{E753} {} de fichiers en ligne seulement (OneDrive…), pas sur le disque, non comptés", ops::human(root.cloud_bytes)));
         }
         let scanned_drive = ops::drive_of(&scan.path);
         let whole_drive = scan.path.to_string_lossy().trim_end_matches('\\').len() == 2;
@@ -617,11 +617,11 @@ impl App {
                 let (arrow, icon, color) = match &row.kind {
                     tree::Kind::Dir { has_kids, open } => (
                         if !has_kids { "" } else if *open { "▼" } else { "▶" },
-                        if row.denied { "🔒" } else { "📁" },
+                        if row.denied { "\u{E72E}" } else { "\u{E8B7}" },
                         if row.denied { GREY } else { Color32::WHITE },
                     ),
-                    tree::Kind::Link(_) => ("", "🔗", GREEN),
-                    tree::Kind::File => ("", "📄", Color32::from_rgb(200, 200, 200)),
+                    tree::Kind::Link(_) => ("", "\u{E71B}", GREEN),
+                    tree::Kind::File => ("", "\u{E8A5}", Color32::from_rgb(200, 200, 200)),
                     tree::Kind::Others => ("", "…", GREY),
                 };
                 p.text(egui::pos2(x0, y), egui::Align2::LEFT_CENTER, arrow, small.clone(), GREY);
@@ -666,28 +666,28 @@ impl App {
                 let path = PathBuf::from(&row.path);
                 resp.context_menu(|ui| {
                     if is_dir {
-                        if ui.button("🔍 N'afficher que ce dossier").clicked() {
+                        if ui.button("\u{E721} N'afficher que ce dossier").clicked() {
                             focus = Some(row.path.clone());
                             ui.close();
                         }
                         let movable = !row.denied && ops::forbidden(&path).is_none();
-                        if ui.add_enabled(movable, egui::Button::new("📦 Déplacer ce dossier vers un autre disque…")).clicked() {
+                        if ui.add_enabled(movable, egui::Button::new("\u{E8DE} Déplacer ce dossier vers un autre disque…")).clicked() {
                             take = Some(path.clone());
                             ui.close();
                         }
                     }
-                    if !matches!(row.kind, tree::Kind::Others) && ui.button("📂 Ouvrir dans l'Explorateur").clicked() {
+                    if !matches!(row.kind, tree::Kind::Others) && ui.button("\u{E838} Ouvrir dans l'Explorateur").clicked() {
                         explore = Some(path.clone());
                         ui.close();
                     }
-                    if ui.button("📋 Copier le chemin").clicked() {
+                    if ui.button("\u{E8C8} Copier le chemin").clicked() {
                         ui.ctx().copy_text(row.path.trim_end_matches('\\').to_string());
                         ui.close();
                     }
                     let label = match row.kind {
-                        tree::Kind::File => Some("🗑 Supprimer ce fichier…"),
-                        tree::Kind::Dir { .. } => Some("🗑 Supprimer ce dossier…"),
-                        tree::Kind::Link(_) => Some("🗑 Supprimer ce lien (le contenu pointé reste)…"),
+                        tree::Kind::File => Some("\u{E74D} Supprimer ce fichier…"),
+                        tree::Kind::Dir { .. } => Some("\u{E74D} Supprimer ce dossier…"),
+                        tree::Kind::Link(_) => Some("\u{E74D} Supprimer ce lien (le contenu pointé reste)…"),
                         tree::Kind::Others => None,
                     };
                     if let Some(label) = label {
@@ -754,7 +754,7 @@ impl App {
                 ui.label("Dossier à déplacer");
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.src).desired_width(560.0).hint_text(r"C:\Users\…\dossier"));
-                    if ui.button("📁").clicked() {
+                    if ui.button("\u{E8B7}").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             self.src = p.display().to_string();
                         }
@@ -765,7 +765,7 @@ impl App {
                 ui.label("Disque / dossier de destination");
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.dest_root).desired_width(560.0));
-                    if ui.button("📁").clicked() {
+                    if ui.button("\u{E8B7}").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             self.dest_root = p.display().to_string();
                         }
@@ -783,10 +783,10 @@ impl App {
             });
 
             ui.separator();
-            ui.checkbox(&mut self.backup, format!("💾 Faire une sauvegarde avant (dans {}\\Backups)", self.dest_root.trim()));
+            ui.checkbox(&mut self.backup, format!("\u{E74E} Faire une sauvegarde avant (dans {}\\Backups)", self.dest_root.trim()));
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.kill, "⛔ Fermer les applis qui utilisent ce dossier");
-                if ui.small_button("🔄 Détecter").clicked() {
+                ui.checkbox(&mut self.kill, "\u{E711} Fermer les applis qui utilisent ce dossier");
+                if ui.small_button("\u{E72C} Détecter").clicked() {
                     self.refresh_procs();
                 }
             });
@@ -809,14 +809,14 @@ impl App {
                     );
                 });
             }
-            ui.checkbox(&mut self.force, "💪 Forcer : fermer tout programme qui bloque le dossier")
+            ui.checkbox(&mut self.force, "\u{E945} Forcer : fermer tout programme qui bloque le dossier")
                 .on_hover_text(
                     "Au moment de la bascule, LinkMover demande à Windows quels programmes ont un fichier du dossier ouvert \
                      et les ferme, même s'ils ne sont pas dans la liste ci-dessus. Les programmes système ne sont jamais fermés.",
                 );
             if self.force {
                 ui.indent("force_shell", |ui| {
-                    ui.checkbox(&mut self.force_shell, "🪟 Forcer aussi Windows : Explorateur, menu Démarrer, saisie de texte…")
+                    ui.checkbox(&mut self.force_shell, "\u{E770} Forcer aussi Windows : Explorateur, menu Démarrer, saisie de texte…")
                         .on_hover_text(
                             "Pour les dossiers que l'interface de Windows garde ouverts (comme le cache NVIDIA DXCache). \
                              Seuls des morceaux de l'interface qui redémarrent seuls sont fermés : la barre des tâches \
@@ -825,7 +825,7 @@ impl App {
                 });
             }
             ui.horizontal(|ui| {
-                ui.label("⚙ Service Windows à arrêter pendant l'opération :");
+                ui.label("\u{E713} Service Windows à arrêter pendant l'opération :");
                 ui.add(egui::TextEdit::singleline(&mut self.service).desired_width(220.0).hint_text("optionnel"));
                 if !self.service.trim().is_empty() && !self.is_admin {
                     ui.colored_label(ORANGE, "nécessite l'admin");
@@ -857,7 +857,7 @@ impl App {
                 );
             }
             ui.horizontal(|ui| {
-                let btn = egui::Button::new(RichText::new("🚀 Déplacer et créer la jonction").size(16.0));
+                let btn = egui::Button::new(RichText::new("\u{E72A} Déplacer et créer la jonction").size(16.0));
                 if ui.add_enabled(problem.is_none(), btn).clicked() {
                     let names = |l: &[procs::Proc]| {
                         let mut v: Vec<String> = l.iter().map(|p| p.name.clone()).collect();
@@ -919,17 +919,17 @@ impl App {
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .button("📥 Importer les jonctions existantes")
+                    .button("\u{E896} Importer les jonctions existantes")
                     .on_hover_text("Cherche dans ton profil les jonctions qui pointent vers un autre disque")
                     .clicked()
                 {
                     self.start("Import des jonctions", jobs::do_import);
                 }
-                if ui.button("📂 Fichier d'historique").clicked() {
+                if ui.button("\u{E838} Fichier d'historique").clicked() {
                     open_in_explorer(&history::file());
                 }
                 ui.separator();
-                ui.label("🔎");
+                ui.label("\u{E721}");
                 ui.add(egui::TextEdit::singleline(&mut self.hist_search).desired_width(200.0).hint_text("chercher un nom, un chemin"));
                 ui.separator();
                 for (f, label) in [
@@ -977,7 +977,7 @@ impl App {
         let mut pick: Option<Option<String>> = None;
         ui.horizontal_wrapped(|ui| {
             let sel = self.hist_drive.is_none();
-            if drive_card(ui, sel, "🔗 Tous les disques", &format!("{all_n} liaisons · {}", ops::human(all_b)), None, "Place libérée sur les disques d'origine").clicked() {
+            if drive_card(ui, sel, "\u{E71B} Tous les disques", &format!("{all_n} liaisons · {}", ops::human(all_b)), None, "Place libérée sur les disques d'origine").clicked() {
                 pick = Some(None);
             }
             for (d, n, b) in &per_drive {
@@ -988,7 +988,7 @@ impl App {
                 };
                 let bar = disk.map(|(free, total)| (*b, total.saturating_sub(free), total));
                 let sel = self.hist_drive.as_deref() == Some(d.as_str());
-                if drive_card(ui, sel, &format!("🖴 {d}"), &format!("{n} liaison(s) · {}", ops::human(*b)), bar, &sub).clicked() {
+                if drive_card(ui, sel, &format!("\u{EDA2} {d}"), &format!("{n} liaison(s) · {}", ops::human(*b)), bar, &sub).clicked() {
                     pick = Some(Some(d.clone()));
                 }
             }
@@ -1038,21 +1038,21 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_enabled_ui(!locked, |ui| {
                                 ui.menu_button("⋯", |ui| {
-                                    if ui.button("📂 Ouvrir l'emplacement d'origine").clicked() {
+                                    if ui.button("\u{E838} Ouvrir l'emplacement d'origine").clicked() {
                                         open_in_explorer(Path::new(&e.source).parent().unwrap_or(Path::new(&e.source)));
                                         ui.close();
                                     }
-                                    if ui.button("📋 Copier les chemins").clicked() {
+                                    if ui.button("\u{E8C8} Copier les chemins").clicked() {
                                         ui.ctx().copy_text(format!("{}\n{}", e.source, e.target));
                                         ui.close();
                                     }
                                     if e.backup.is_some() {
                                         ui.separator();
-                                        if ui.button("⏪ Restaurer la sauvegarde").clicked() {
+                                        if ui.button("\u{E7A7} Restaurer la sauvegarde").clicked() {
                                             action = Some(Confirm::Restore { id: e.id, from_backup: true, names: Vec::new() });
                                             ui.close();
                                         }
-                                        if ui.button("🗑 Supprimer la sauvegarde").clicked() {
+                                        if ui.button("\u{E74D} Supprimer la sauvegarde").clicked() {
                                             action = Some(Confirm::DeleteBackup(e.id));
                                             ui.close();
                                         }
@@ -1073,7 +1073,7 @@ impl App {
                                         relocate = Some(e.id);
                                     }
                                 }
-                                if ui.button("📂 Ouvrir").clicked() {
+                                if ui.button("\u{E838} Ouvrir").clicked() {
                                     open_in_explorer(Path::new(&e.target));
                                 }
                             });
@@ -1090,7 +1090,7 @@ impl App {
                             info = format!("{info} · annulée le {r}");
                         }
                         if e.backup.is_some() {
-                            info = format!("{info} · 💾 sauvegarde");
+                            info = format!("{info} · \u{E74E} sauvegarde");
                         }
                         ui.label(RichText::new(info).small().color(GREY));
                     });
@@ -1154,7 +1154,7 @@ impl App {
                             continue;
                         }
                         let enough = free > e.bytes + (1 << 30);
-                        let txt = RichText::new(format!("🖴 {drv}  {} libres", ops::human(free))).color(if enough { Color32::WHITE } else { RED });
+                        let txt = RichText::new(format!("\u{EDA2} {drv}  {} libres", ops::human(free))).color(if enough { Color32::WHITE } else { RED });
                         if ui.button(txt).clicked() {
                             let tail = Path::new(&d.dest_root).strip_prefix(format!("{}\\", ops::drive_of(Path::new(&d.dest_root)))).map(|p| p.display().to_string()).unwrap_or_default();
                             d.dest_root = if tail.is_empty() { format!("{drv}\\C-Offload") } else { format!("{drv}\\{tail}") };
@@ -1165,7 +1165,7 @@ impl App {
                     ui.label("Dossier de destination");
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut d.dest_root).desired_width(420.0));
-                        if ui.button("📁").clicked() {
+                        if ui.button("\u{E8B7}").clicked() {
                             if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                 d.dest_root = p.display().to_string();
                             }
@@ -1179,11 +1179,11 @@ impl App {
                 let new_t = PathBuf::from(d.dest_root.trim()).join(d.name.trim());
                 ui.label(RichText::new(format!("{}  ⇐ jonction ⇐  {}", new_t.display(), e.source)).color(GREY));
                 ui.add_space(6.0);
-                ui.checkbox(&mut d.kill, "⛔ Fermer les applis liées à ce dossier");
-                ui.checkbox(&mut d.force, "💪 Forcer : fermer tout programme qui bloque le dossier");
+                ui.checkbox(&mut d.kill, "\u{E711} Fermer les applis liées à ce dossier");
+                ui.checkbox(&mut d.force, "\u{E945} Forcer : fermer tout programme qui bloque le dossier");
                 if d.force {
                     ui.indent("rf", |ui| {
-                        ui.checkbox(&mut d.force_shell, "🪟 Forcer aussi Windows (Explorateur, menu Démarrer…)");
+                        ui.checkbox(&mut d.force_shell, "\u{E770} Forcer aussi Windows (Explorateur, menu Démarrer…)");
                     });
                 }
                 let free = ops::free_space(&new_t);
@@ -1362,7 +1362,7 @@ impl App {
                     lines.push((RED, "⚠ Fichier de Windows ou d'un programme installé : le supprimer peut casser ce programme.".into()));
                 }
                 if !self.is_admin {
-                    lines.push((GREY, "🛡 S'il est protégé, LinkMover demandera les droits admin (fenêtre UAC), comme un sudo.".into()));
+                    lines.push((GREY, "\u{EA18} S'il est protégé, LinkMover demandera les droits admin (fenêtre UAC), comme un sudo.".into()));
                 }
             }
         }
@@ -1552,12 +1552,22 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     };
     let text = load("segoe", "segoeui.ttf");
+    // Icônes de Windows (celles de l'Explorateur et des Paramètres), écrites en `\u{E…}` dans
+    // les libellés : Windows 11 a Segoe Fluent Icons, Windows 10 Segoe MDL2 Assets (mêmes codes).
+    let icons = load("segoe-icons", "SegoeIcons.ttf") || load("segoe-icons", "segmdl2.ttf");
     let sym = load("segoe-symbol", "seguisym.ttf");
     let emoji = load("segoe-emoji", "seguiemj.ttf");
+    // Les icônes tombent un peu haut à côté du texte : on les recale sur la ligne.
+    if let Some(f) = fonts.font_data.get_mut("segoe-icons").and_then(Arc::get_mut) {
+        f.tweak.y_offset_factor = 0.12;
+    }
     for (family, front) in [(FontFamily::Proportional, true), (FontFamily::Monospace, false)] {
         let list = fonts.families.entry(family).or_default();
         if front && text {
             list.insert(0, "segoe".into());
+        }
+        if icons {
+            list.push("segoe-icons".into());
         }
         if sym {
             list.push("segoe-symbol".into());
