@@ -113,6 +113,21 @@ impl Scan {
         s
     }
 
+    /// Retire de l'arbre un fichier ou un dossier supprimé (chemin tel qu'affiché) et met les
+    /// tailles à jour.
+    pub fn remove(&self, path: &str) {
+        let base = self.path.display().to_string();
+        let Some(rel) = path.strip_prefix(base.trim_end_matches('\\')) else { return };
+        let mut parts: Vec<&str> = rel.split('\\').filter(|s| !s.is_empty()).collect();
+        let Some(name) = parts.pop() else { return };
+        let mut root = self.root.lock().unwrap();
+        if let Some(g) = remove_in(&mut root, &parts, name) {
+            let sub = |a: &AtomicU64, v: u64| a.store(a.load(Ordering::Relaxed).saturating_sub(v), Ordering::Relaxed);
+            sub(&self.bytes, g.size);
+            sub(&self.files, g.files);
+        }
+    }
+
     pub fn elapsed_secs(&self) -> f32 {
         if self.done.load(Ordering::Relaxed) {
             self.elapsed_ms.load(Ordering::Relaxed) as f32 / 1000.0
@@ -120,6 +135,43 @@ impl Scan {
             self.started.elapsed().as_secs_f32()
         }
     }
+}
+
+/// Ce qu'une suppression retire de chaque dossier au-dessus.
+struct Gone {
+    size: u64,
+    files: u64,
+    dirs: u64,
+    denied: u64,
+    cloud: u64,
+}
+
+/// Retire `name` (gros fichier ou sous-dossier) du dossier atteint par `dirs`.
+fn remove_in(n: &mut Node, dirs: &[&str], name: &str) -> Option<Gone> {
+    let g = match dirs.split_first() {
+        None => {
+            if let Some(i) = n.top_files.iter().position(|f| f.0.eq_ignore_ascii_case(name)) {
+                let size = n.top_files.remove(i).1;
+                Gone { size, files: 1, dirs: 0, denied: 0, cloud: 0 }
+            } else {
+                let i = n.children.iter().position(|c| c.name.eq_ignore_ascii_case(name))?;
+                let c = n.children.remove(i);
+                Gone { size: c.size, files: c.files, dirs: 1 + c.dirs, denied: c.denied_below, cloud: c.cloud_bytes }
+            }
+        }
+        Some((d, rest)) => {
+            let c = n.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case(d))?;
+            let g = remove_in(c, rest, name)?;
+            n.sort();
+            g
+        }
+    };
+    n.size = n.size.saturating_sub(g.size);
+    n.files = n.files.saturating_sub(g.files);
+    n.dirs = n.dirs.saturating_sub(g.dirs);
+    n.denied_below = n.denied_below.saturating_sub(g.denied);
+    n.cloud_bytes = n.cloud_bytes.saturating_sub(g.cloud);
+    Some(g)
 }
 
 /// Racine : ses fichiers d'abord, puis ses sous-dossiers par une équipe de threads ; chacun est
