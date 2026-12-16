@@ -2,13 +2,16 @@ name: Release
 # Publie une nouvelle version de LinkMover dès que la version de Cargo.toml change sur main.
 # Pour sortir une mise à jour : monter `version` dans Cargo.toml, pousser (ou fusionner) sur main.
 # Si la release vX.Y.Z existe déjà, rien n'est construit : un push sans changement de version ne publie rien.
+# Un changement qui ne touche que la doc (README…) ne lance même pas le workflow.
 # Les apps installées voient la release (dernière release publique) et proposent la mise à jour.
 # Sur une PR (ou lancé à la main sur une autre branche) : essai à blanc (installeur construit et joint au run, rien n'est publié).
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'LICENSE', '.gitignore']
   pull_request:
     branches: [main]
+    paths-ignore: ['**.md', 'LICENSE', '.gitignore']
   workflow_dispatch:
 
 permissions:
