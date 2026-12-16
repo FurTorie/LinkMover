@@ -339,7 +339,11 @@ impl App {
                     relaunch_admin(self.worker.clone());
                 }
                 ui.separator();
+                // Place libre seulement s'il reste de la place : sinon le texte passerait sur les onglets.
                 for (d, f) in self.free.iter().rev() {
+                    if ui.available_width() < 160.0 {
+                        break;
+                    }
                     let c = if *f < 5 * 1024 * 1024 * 1024 { RED } else { GREY };
                     ui.colored_label(c, format!("{d} {} libres", ops::human(*f)));
                 }
@@ -383,13 +387,17 @@ impl App {
                 ui.label(RichText::new("Installation de la mise à jour…").color(GREY));
             }
             st => {
-                let (txt, tip) = match &st {
-                    update::State::Checking => (format!("v{} · vérification…", update::VERSION), "Recherche d'une mise à jour".to_string()),
-                    update::State::UpToDate => (format!("v{}", update::VERSION), "À jour. Clic : vérifier maintenant".to_string()),
-                    update::State::Failed(e) => (format!("v{} \u{E7BA}", update::VERSION), format!("Vérification impossible : {e}\nClic : réessayer")),
-                    _ => (format!("v{}", update::VERSION), "Clic : vérifier les mises à jour".to_string()),
+                let (txt, color, tip) = match &st {
+                    update::State::Checking => (format!("v{} · vérification…", update::VERSION), GREY, "Recherche d'une mise à jour".to_string()),
+                    update::State::UpToDate => (format!("v{} · à jour", update::VERSION), GREY, "C'est la dernière version. Clic : vérifier à nouveau".to_string()),
+                    update::State::Failed(e) => (
+                        format!("v{} · \u{E7BA} vérification impossible", update::VERSION),
+                        ORANGE,
+                        format!("Impossible de vérifier les mises à jour : {e}.\nClic : réessayer"),
+                    ),
+                    _ => (format!("v{}", update::VERSION), GREY, "Clic : vérifier les mises à jour".to_string()),
                 };
-                if ui.add(egui::Label::new(RichText::new(txt).small().color(GREY)).sense(egui::Sense::click())).on_hover_text(tip).clicked() {
+                if ui.add(egui::Label::new(RichText::new(txt).small().color(color)).sense(egui::Sense::click())).on_hover_text(tip).clicked() {
                     self.updater.check(ui.ctx());
                 }
             }

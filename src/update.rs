@@ -110,19 +110,39 @@ impl Updater {
 }
 
 /// `curl.exe` est livré avec Windows 10 et 11 : pas besoin d'un client HTTPS dans l'app.
-fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
+/// `follow` : suivre les redirections (téléchargements) ; sinon on lit seulement leur adresse.
+fn run_curl(follow: bool, args: &[&str]) -> Result<Vec<u8>, String> {
     let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let out = std::process::Command::new(Path::new(&sys).join(r"System32\curl.exe"))
-        .args(["-fsSL", "--retry", "2", "-A", "LinkMover", "-H", "Accept: application/vnd.github+json"])
+        .args(["-fsS", "--retry", "2", "-A", "LinkMover"])
+        .args(if follow { &["-L"][..] } else { &[][..] })
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("curl introuvable : {e}"))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "pas de connexion à GitHub".into() } else { err });
+        return Err(explain_curl(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
     }
     Ok(out.stdout)
+}
+
+fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
+    run_curl(true, args)
+}
+
+/// Message lisible à partir de l'erreur de curl (son texte brut est en anglais et mal encodé).
+fn explain_curl(code: Option<i32>, stderr: &str) -> String {
+    match code {
+        Some(6) => "pas d'accès à internet (GitHub introuvable)".into(),
+        Some(7) => "GitHub ne répond pas (connexion refusée)".into(),
+        Some(28) => "GitHub met trop de temps à répondre".into(),
+        Some(22) => "fichier introuvable sur GitHub".into(),
+        Some(35 | 60) => "le réseau détourne la connexion à GitHub (certificat refusé) : box, DNS, VPN ou antivirus".into(),
+        _ => {
+            let first = stderr.lines().next().unwrap_or_default().trim();
+            if first.is_empty() { "pas de connexion à GitHub".into() } else { first.to_string() }
+        }
+    }
 }
 
 /// "1.2.10" → [1, 2, 10] ; un `v` devant est ignoré.
@@ -134,32 +154,40 @@ pub fn newer(remote: &str, local: &str) -> bool {
     parse(remote) > parse(local)
 }
 
+/// Version de la dernière release, lue dans la redirection de github.com/…/releases/latest.
+/// Ne passe pas par api.github.com, que certains réseaux bloquent.
+fn latest_tag() -> Result<String, String> {
+    let url = format!("https://github.com/{REPO}/releases/latest");
+    let out = run_curl(false, &["--max-time", "20", "-o", "NUL", "-w", "%{redirect_url}", &url])?;
+    let loc = String::from_utf8_lossy(&out).trim().to_string();
+    let tag = loc.rsplit_once("/tag/").map(|(_, t)| t.to_string()).unwrap_or_default();
+    if parse(&tag).is_empty() {
+        return Err("aucune release publiée trouvée".into());
+    }
+    Ok(tag.trim_start_matches('v').to_string())
+}
+
+/// Repli : l'API GitHub, si github.com n'a pas répondu.
+fn latest_tag_api() -> Result<String, String> {
+    let body = curl(&["--max-time", "20", "-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{REPO}/releases/latest")])?;
+    let j: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("réponse GitHub illisible : {e}"))?;
+    Ok(j["tag_name"].as_str().unwrap_or_default().trim_start_matches('v').to_string())
+}
+
 /// Dernière release publiée, si elle est plus récente que cette app.
 fn latest() -> Result<Option<Release>, String> {
-    let body = curl(&["--max-time", "20", &format!("https://api.github.com/repos/{REPO}/releases/latest")])?;
-    let j: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("réponse GitHub illisible : {e}"))?;
-    let version = j["tag_name"].as_str().unwrap_or_default().trim_start_matches('v').to_string();
+    let version = latest_tag().or_else(|e| latest_tag_api().map_err(|_| e))?;
     if !newer(&version, VERSION) {
         return Ok(None);
     }
-    let assets = j["assets"].as_array().cloned().unwrap_or_default();
-    let url = |pred: &dyn Fn(&str) -> bool| {
-        assets
-            .iter()
-            .find(|a| a["name"].as_str().is_some_and(pred))
-            .and_then(|a| a["browser_download_url"].as_str())
-            .map(String::from)
-    };
-    let installer = url(&|n: &str| n.starts_with("LinkMover-Setup") && n.ends_with(".exe"))
-        .ok_or("la release n'a pas d'installeur")?;
-    let sha_url = url(&|n: &str| n.starts_with("LinkMover-Setup") && n.ends_with(".exe.sha256"))
-        .ok_or("la release n'a pas d'empreinte SHA-256")?;
-    let sha = String::from_utf8_lossy(&curl(&["--max-time", "20", &sha_url])?).to_string();
+    // Noms fixés par le workflow Release.
+    let installer = format!("https://github.com/{REPO}/releases/download/v{version}/LinkMover-Setup-{version}.exe");
+    let sha = String::from_utf8_lossy(&curl(&["--max-time", "20", &format!("{installer}.sha256")])?).to_string();
     let sha256 = sha.split_whitespace().next().unwrap_or_default().to_lowercase();
     if sha256.len() != 64 {
         return Err("empreinte SHA-256 invalide".into());
     }
-    let notes = j["body"].as_str().unwrap_or_default().to_string();
+    let notes = format!("Nouveautés : https://github.com/{REPO}/releases/tag/v{version}");
     Ok(Some(Release { version, notes, installer, sha256 }))
 }
 
