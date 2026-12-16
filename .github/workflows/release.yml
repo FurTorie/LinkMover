@@ -1,14 +1,17 @@
 name: Release
-# Publie une nouvelle version de LinkMover dès que la version de Cargo.toml change sur main.
+# Publie une release UNIQUEMENT quand la version de Cargo.toml change sur main.
 # Pour sortir une mise à jour : monter `version` dans Cargo.toml, pousser (ou fusionner) sur main.
-# Si la release vX.Y.Z existe déjà, rien n'est construit : un push sans changement de version ne publie rien.
-# Les apps installées voient la release (dernière release publique) et proposent la mise à jour.
-# Sur une PR (ou lancé à la main sur une autre branche) : essai à blanc (installeur construit et joint au run, rien n'est publié).
+# Économie de minutes :
+#  - le workflow ne se lance que si Cargo.toml change (un push de code, de doc ou de workflow ne lance rien) ;
+#  - un petit job Linux compare la version de Cargo.toml avec celle d'avant le push : si elle n'a pas bougé
+#    (ex. ajout d'une dépendance), tout s'arrête là, sans démarrer Windows.
+#  - plus d'essai à blanc sur les PR.
+# Lancé à la main (Actions → Release → Run workflow) : sur main, publie la version si sa release manque encore ;
+# sur une autre branche, essai à blanc (installeur construit et joint au run, rien n'est publié).
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+    paths: [Cargo.toml]
   workflow_dispatch:
 
 permissions:
@@ -19,56 +22,64 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      construire: ${{ steps.v.outputs.construire }}
+      publier: ${{ steps.v.outputs.publier }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: La version a-t-elle changé ?
+        id: v
+        env:
+          AVANT: ${{ github.event.before }}
+        run: |
+          version() { git show "$1:Cargo.toml" 2>/dev/null | sed -n 's/^version *= *"\([^"]*\)".*/\1/p' | head -1; }
+          v=$(version HEAD)
+          [ -n "$v" ] || { echo "::error::version introuvable dans Cargo.toml"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          non() { echo "construire=false" >> "$GITHUB_OUTPUT"; echo "publier=false" >> "$GITHUB_OUTPUT"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "construire=true" >> "$GITHUB_OUTPUT"; echo "publier=false" >> "$GITHUB_OUTPUT"
+            echo "Essai à blanc sur $GITHUB_REF_NAME : installeur construit, rien n'est publié." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Version juste avant ce push (le push peut contenir plusieurs commits).
+          if [ "$GITHUB_EVENT_NAME" = push ] && git fetch -q --depth=1 origin "$AVANT" 2>/dev/null \
+             && [ "$(version FETCH_HEAD)" = "$v" ]; then
+            non "Cargo.toml a changé mais pas la version ($v) : pas de release."
+          fi
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            non "La release v$v existe déjà : rien à publier."
+          fi
+          echo "construire=true" >> "$GITHUB_OUTPUT"; echo "publier=true" >> "$GITHUB_OUTPUT"
+
   release:
+    needs: version
+    if: needs.version.outputs.construire == 'true'
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Version de Cargo.toml
-        id: v
-        shell: pwsh
-        run: |
-          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-          if (-not $m) { throw "version introuvable dans Cargo.toml" }
-          $v = $m.Matches[0].Groups[1].Value
-          "version=$v" >> $env:GITHUB_OUTPUT
-          if ($env:GITHUB_REF -ne 'refs/heads/main') {
-            "construire=true" >> $env:GITHUB_OUTPUT
-            "publier=false" >> $env:GITHUB_OUTPUT
-            "Essai à blanc sur $env:GITHUB_REF_NAME : installeur construit, rien n'est publié." >> $env:GITHUB_STEP_SUMMARY
-            exit 0
-          }
-          gh release view "v$v" --repo $env:GITHUB_REPOSITORY *> $null
-          if ($LASTEXITCODE -eq 0) {
-            "construire=false" >> $env:GITHUB_OUTPUT
-            "publier=false" >> $env:GITHUB_OUTPUT
-            "La release v$v existe déjà : rien à publier (monte la version dans Cargo.toml)." >> $env:GITHUB_STEP_SUMMARY
-          } else {
-            "construire=true" >> $env:GITHUB_OUTPUT
-            "publier=true" >> $env:GITHUB_OUTPUT
-          }
-          exit 0
-
       - name: Rust
-        if: steps.v.outputs.construire == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust
-        if: steps.v.outputs.construire == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Compiler
-        if: steps.v.outputs.construire == 'true'
         run: cargo build --release
 
       - name: Tests (versions, arbre, tailles)
-        if: steps.v.outputs.construire == 'true'
         run: "cargo test --release -- update:: tree:: ops::"
 
       - name: Installeur (Inno Setup)
-        if: steps.v.outputs.construire == 'true'
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -76,14 +87,13 @@ jobs:
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw "installation d'Inno Setup impossible" }
           }
-          & $iscc "/DAppVersion=${{ steps.v.outputs.version }}" installer\linkmover.iss
+          & $iscc "/DAppVersion=${{ needs.version.outputs.version }}" installer\linkmover.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC a échoué" }
 
       - name: Fichiers de la release
-        if: steps.v.outputs.construire == 'true'
         shell: pwsh
         run: |
-          $v = "${{ steps.v.outputs.version }}"
+          $v = "${{ needs.version.outputs.version }}"
           Copy-Item target\release\linkmover.exe "dist\LinkMover-$v-portable.exe"
           foreach ($f in Get-ChildItem dist\*.exe) {
             $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
@@ -92,17 +102,16 @@ jobs:
           Get-ChildItem dist
 
       - name: Joindre l'installeur au run
-        if: steps.v.outputs.construire == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: LinkMover-${{ steps.v.outputs.version }}
+          name: LinkMover-${{ needs.version.outputs.version }}
           path: dist/
 
       - name: Publier la release
-        if: steps.v.outputs.publier == 'true'
+        if: needs.version.outputs.publier == 'true'
         shell: pwsh
         run: |
-          $v = "${{ steps.v.outputs.version }}"
+          $v = "${{ needs.version.outputs.version }}"
           gh release create "v$v" (Get-ChildItem dist\*).FullName `
             --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
             --title "LinkMover $v" --generate-notes --latest
