@@ -37,7 +37,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("LinkMover")
             .with_inner_size([1000.0, 700.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            .with_icon(egui::IconData { rgba: include_bytes!("../assets/icon-128.rgba").to_vec(), width: 128, height: 128 }),
         ..Default::default()
     };
     eframe::run_native("LinkMover", opts, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))

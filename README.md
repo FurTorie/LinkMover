@@ -1,4 +1,6 @@
-# LinkMover
+<p align="center"><img src="assets/linkmover.png" width="128" alt="LinkMover"></p>
+
+<h1 align="center">LinkMover</h1>
 
 **English** · [Français](README.fr.md)
 
@@ -10,7 +12,21 @@ Free up space on `C:` without breaking anything. LinkMover moves a folder to ano
 **junction** in its place: Windows and your apps keep finding the folder at its usual path, while its
 content now lives on the other drive.
 
+Made for a `C:` drive that's always full: games, Windows and app caches (NVIDIA, Docker, Discord…), videos,
+downloads. LinkMover shows what takes the space, then sends it elsewhere in one click.
+
 > The app's interface is in French.
+
+![Analyze: the whole drive as a tree sorted by size](docs/captures/analyser.png)
+
+## Screenshots
+
+| | |
+| --- | --- |
+| ![Right-click: move, open, delete](docs/captures/clic-droit.png) | ![Move: verified copy, then a junction](docs/captures/deplacer.png) |
+| Right-click: move, open, delete | Move: verified copy, then a junction |
+
+![Links: every moved folder, by drive](docs/captures/liaisons.png)
 
 ## Download
 
@@ -103,5 +119,7 @@ publishing, run the workflow by hand (**Actions → Release → Run workflow**) 
 | `src/delete.rs` | Deletion from the tree, with elevation when needed |
 | `src/update.rs` | Update check and install |
 | `src/history.rs` | Link history |
+| `assets/` | Logo (`make_icon.py` regenerates `linkmover.ico` and `linkmover.png`) |
+| `build.rs` | Embeds the logo in the exe |
 | `installer/linkmover.iss` | Inno Setup installer script |
 | `vendor/winit` | Patched winit (window growing in a loop between two screens, see `vendor/winit/LINKMOVER.md`) |
